@@ -8,12 +8,15 @@ Coordinate convention follows OpenCV's camera frame:
 * +Z: forward from the camera into the scene
 
 MediaPipe tracks the palm. By default, local Qwen 4B grounds a generic object
-from a text prompt and SigLIP verifies the proposed crop; YOLOE-26 remains an
-optional fallback. In remote mode, the Pi retains the camera feed for hand
-tracking while sending JPEG frames to a computer that returns a normalized
-object box. The Logitech C270 is a monocular RGB camera, not a depth camera, so
-both positions are estimates rather than direct or safety-grade distance
-measurements.
+from a text prompt and SigLIP verifies the proposed crop. The first verified
+product remains the immutable target until the hand leaves the camera frame.
+CSRT follows a newly detected target only until its first hand occlusion; nearby
+shelf features then become the sole tracker for that target. A fresh Qwen
+detection starts a new CSRT-then-anchor cycle. YOLOE-26 remains an optional
+fallback. In remote mode, the Pi retains the camera feed for hand tracking while
+sending JPEG frames to a computer that returns a normalized object box. The
+Logitech C270 is a monocular RGB camera, not a depth camera, so both positions
+are estimates rather than direct or safety-grade distance measurements.
 """
 
 from __future__ import annotations
@@ -39,6 +42,40 @@ import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
+from initial_depth import (
+    DEFAULT_METRIC_MONOCULAR_MODEL,
+    DEFAULT_ULTRASONIC_BAUD,
+    FusedInitialDepthProvider,
+    InitialDepthEstimate,
+    InitialDepthProvider,
+    MonocularInitialDepthProvider,
+    SerialUltrasonicReader,
+    UltrasonicBuffer,
+    UltrasonicInitialDepthProvider,
+    target_world_xyz,
+    visual_stationary_check,
+)
+
+from stereo_camera_utils import (
+    choose_uncalibrated_pair,
+    macos_camera_inventory,
+    open_camera as open_stereo_camera,
+    parse_camera_selector,
+    read_camera_pair,
+    rectification_maps,
+)
+from target_projection import FixedWorldTarget, ProjectedTarget
+from vio_pose import (
+    DEFAULT_IMU_BAUD,
+    DepthAssistedVisualOdometry,
+    IdentityVioPoseProvider,
+    ReplayVioPoseProvider,
+    SerialImuReader,
+    VioPose,
+    VisualInertialOdometry,
+    pose_motion,
+)
+
 # MLX-VLM creates disabled tqdm progress bars during inference. tqdm's default
 # lock is a multiprocessing RLock, which allocates an unnecessary named
 # semaphore and can race with Python's resource tracker during shutdown. This
@@ -63,6 +100,8 @@ DEFAULT_OBJECT_NMS_THRESHOLD = 0.45
 DEFAULT_OBJECT_INPUT_SIZE = 320
 DEFAULT_OBJECT_DETECTION_INTERVAL = 3
 DEFAULT_GUIDANCE_RADIUS_FRACTION = 0.075
+DEFAULT_MINIMUM_GUIDANCE_RADIUS_PIXELS = 60
+DEFAULT_CLOSE_RANGE_LOCK_FRACTION = 0.55
 DEFAULT_QWEN_BACKEND = "auto"
 DEFAULT_QWEN_MODEL = None
 DEFAULT_QWEN_MLX_MODEL = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
@@ -73,6 +112,30 @@ DEFAULT_QWEN_QUANTIZATION = "auto"
 DEFAULT_QWEN_UPLOAD_WIDTH = 864
 DEFAULT_QWEN_MAX_NEW_TOKENS = 64
 DEFAULT_QWEN_SLOW_SECONDS = 2.0
+DEFAULT_OBJECT_TRACKER = "csrt"
+DEFAULT_STEREO_CALIBRATION_PATH = Path(__file__).resolve().with_name(
+    "stereo_calibration.npz"
+)
+DEFAULT_STEREO_NUM_DISPARITIES = 160
+DEFAULT_STEREO_BLOCK_SIZE = 5
+DEFAULT_STEREO_MAXIMUM_DEPTH = 4.0
+DEFAULT_STEREO_INTERVAL = 2
+DEFAULT_MONOCULAR_DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"
+DEFAULT_MONOCULAR_DEPTH_INTERVAL = 3
+INITIAL_DEPTH_FRAME_COUNT = 3
+INITIAL_DEPTH_MAXIMUM_VISUAL_MOTION_PIXELS = 2.0
+INITIAL_DEPTH_MAXIMUM_VIO_TRANSLATION_METERS = 0.015
+INITIAL_DEPTH_MAXIMUM_VIO_ROTATION_DEGREES = 0.75
+HAND_OBJECT_OCCLUSION_FRACTION = 0.08
+ANCHOR_MAX_CORNERS = 160
+ANCHOR_MIN_POINTS = 8
+ANCHOR_QUALITY_LEVEL = 0.01
+ANCHOR_MIN_DISTANCE = 8.0
+ANCHOR_MAX_FLOW_ERROR = 35.0
+ANCHOR_MISSING_CONFIRMATION_FRAMES = 3
+OBJECT_OCCLUSION_CLEAR_FRAMES = 5
+HAND_EXIT_CONFIRMATION_FRAMES = 10
+TRACKING_LOSS_REDETECT_FRAMES = 10
 DEFAULT_SIGLIP_MODEL = "google/siglip2-base-patch16-224"
 DEFAULT_OCR_FUZZY_THRESHOLD = 0.74
 DEFAULT_OCR_MIN_CONFIDENCE = 0.25
@@ -175,6 +238,827 @@ class ObjectDetection:
 
     box: tuple[int, int, int, int]
     confidence: float | None
+
+
+@dataclass(frozen=True)
+class StereoBoxMeasurement:
+    """Metric position measured from valid disparity inside an object box."""
+
+    xyz: np.ndarray
+    valid_fraction: float
+    sample_count: int
+    rectified_box: tuple[int, int, int, int]
+    scale_depth: float
+    scale_sample_count: int
+
+
+@dataclass(frozen=True)
+class MonocularDepthMeasurement:
+    """One shelf-depth signal measured around a frozen object box."""
+
+    signal: float
+    valid_fraction: float
+    sample_count: int
+    inference_seconds: float
+    metric: bool
+
+
+class StereoBoxDepthEstimator:
+    """Measure an unrectified Anker bounding box using a calibrated pair."""
+
+    def __init__(
+        self,
+        calibration_path: Path,
+        num_disparities: int,
+        block_size: int,
+        maximum_depth: float,
+    ) -> None:
+        if not calibration_path.is_file():
+            raise FileNotFoundError(
+                f"Stereo calibration not found: {calibration_path}. Run "
+                "stereo_calibrate.py first."
+            )
+        with np.load(calibration_path, allow_pickle=False) as loaded:
+            self.calibration = {
+                key: np.asarray(loaded[key]).copy() for key in loaded.files
+            }
+        (
+            self.main_map_x,
+            self.main_map_y,
+            self.stereo_map_x,
+            self.stereo_map_y,
+            self.image_size,
+        ) = rectification_maps(self.calibration)
+        self.main_camera_matrix = self.calibration["main_camera_matrix"]
+        self.main_distortion = self.calibration["main_distortion"]
+        self.main_rectification = self.calibration["main_rectification"]
+        self.main_projection = self.calibration["main_projection"]
+        self.reprojection = self.calibration["reprojection_matrix"]
+        self.maximum_depth = maximum_depth
+        stereo_rms_values = np.asarray(
+            self.calibration.get("stereo_rms", np.asarray([]))
+        ).reshape(-1)
+        if stereo_rms_values.size and float(stereo_rms_values[0]) > 1.0:
+            print(
+                "WARNING: stereo calibration RMS is "
+                f"{float(stereo_rms_values[0]):.2f} px; depth is suitable "
+                "for pipeline debugging only. Recalibrate toward <1.0 px."
+            )
+        channel_count = 1
+        self.matcher = cv2.StereoSGBM_create(
+            minDisparity=0,
+            numDisparities=num_disparities,
+            blockSize=block_size,
+            P1=8 * channel_count * block_size * block_size,
+            P2=32 * channel_count * block_size * block_size,
+            disp12MaxDiff=1,
+            preFilterCap=31,
+            uniquenessRatio=10,
+            speckleWindowSize=100,
+            speckleRange=2,
+            mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
+        )
+
+    def _rectified_box(
+        self,
+        raw_box: tuple[int, int, int, int],
+        raw_size: tuple[int, int],
+    ) -> tuple[int, int, int, int] | None:
+        left, top, box_width, box_height = raw_box
+        raw_width, raw_height = raw_size
+        calibration_width, calibration_height = self.image_size
+        scale_x = calibration_width / max(1, raw_width)
+        scale_y = calibration_height / max(1, raw_height)
+        right = left + box_width
+        bottom = top + box_height
+        raw_points = np.float32(
+            [
+                (left * scale_x, top * scale_y),
+                (right * scale_x, top * scale_y),
+                (right * scale_x, bottom * scale_y),
+                (left * scale_x, bottom * scale_y),
+                ((left + right) * 0.5 * scale_x, top * scale_y),
+                ((left + right) * 0.5 * scale_x, bottom * scale_y),
+                (left * scale_x, (top + bottom) * 0.5 * scale_y),
+                (right * scale_x, (top + bottom) * 0.5 * scale_y),
+            ]
+        ).reshape(-1, 1, 2)
+        rectified = cv2.undistortPoints(
+            raw_points,
+            self.main_camera_matrix,
+            self.main_distortion,
+            R=self.main_rectification,
+            P=self.main_projection,
+        ).reshape(-1, 2)
+        if not np.all(np.isfinite(rectified)):
+            return None
+        rectified_left = int(np.clip(np.floor(rectified[:, 0].min()), 0, calibration_width - 1))
+        rectified_right = int(np.clip(np.ceil(rectified[:, 0].max()), 1, calibration_width))
+        rectified_top = int(np.clip(np.floor(rectified[:, 1].min()), 0, calibration_height - 1))
+        rectified_bottom = int(np.clip(np.ceil(rectified[:, 1].max()), 1, calibration_height))
+        if rectified_right - rectified_left < 4 or rectified_bottom - rectified_top < 4:
+            return None
+        return (
+            rectified_left,
+            rectified_top,
+            rectified_right,
+            rectified_bottom,
+        )
+
+    def measure(
+        self,
+        main_frame: np.ndarray,
+        stereo_frame: np.ndarray,
+        raw_box: tuple[int, int, int, int],
+    ) -> StereoBoxMeasurement | None:
+        """Return robust camera-space XYZ for valid pixels inside the box."""
+        raw_size = (main_frame.shape[1], main_frame.shape[0])
+        if main_frame.shape[1::-1] != self.image_size:
+            main_frame = cv2.resize(
+                main_frame,
+                self.image_size,
+                interpolation=cv2.INTER_AREA,
+            )
+        if stereo_frame.shape[1::-1] != self.image_size:
+            stereo_frame = cv2.resize(
+                stereo_frame,
+                self.image_size,
+                interpolation=cv2.INTER_AREA,
+            )
+        main_rectified = cv2.remap(
+            main_frame,
+            self.main_map_x,
+            self.main_map_y,
+            cv2.INTER_LINEAR,
+        )
+        stereo_rectified = cv2.remap(
+            stereo_frame,
+            self.stereo_map_x,
+            self.stereo_map_y,
+            cv2.INTER_LINEAR,
+        )
+        disparity = self.matcher.compute(
+            cv2.cvtColor(main_rectified, cv2.COLOR_BGR2GRAY),
+            cv2.cvtColor(stereo_rectified, cv2.COLOR_BGR2GRAY),
+        ).astype(np.float32) / 16.0
+        points_3d = cv2.reprojectImageTo3D(disparity, self.reprojection)
+        depth = points_3d[:, :, 2]
+        valid = (
+            (disparity > 0.5)
+            & np.isfinite(depth)
+            & (depth > 0.05)
+            & (depth <= self.maximum_depth)
+        )
+        rectified_box = self._rectified_box(raw_box, raw_size)
+        if rectified_box is None:
+            return None
+        left, top, right, bottom = rectified_box
+        inset_x = int(round((right - left) * 0.12))
+        inset_y = int(round((bottom - top) * 0.12))
+        sample_left = min(left + inset_x, right - 1)
+        sample_right = max(sample_left + 1, right - inset_x)
+        sample_top = min(top + inset_y, bottom - 1)
+        sample_bottom = max(sample_top + 1, bottom - inset_y)
+        local_valid = valid[sample_top:sample_bottom, sample_left:sample_right]
+        values = points_3d[
+            sample_top:sample_bottom,
+            sample_left:sample_right,
+        ][local_valid]
+        if values.shape[0] < 12:
+            return None
+        z_values = values[:, 2]
+        lower, upper = np.percentile(z_values, (10.0, 90.0))
+        trimmed = values[(z_values >= lower) & (z_values <= upper)]
+        if trimmed.shape[0] < 6:
+            trimmed = values
+        median = np.median(trimmed, axis=0)
+        # OpenCV rectification uses +X right and +Y down. Convert to the
+        # application's physical convention: +X left and +Y up.
+        xyz = np.asarray((-median[0], -median[1], median[2]), dtype=np.float64)
+        valid_fraction = float(values.shape[0] / max(1, local_valid.size))
+
+        # Estimate camera-to-shelf distance from a ring surrounding the target
+        # rather than from the target pixels themselves. The hand can cover
+        # the product during guidance, but nearby shelf pixels normally remain
+        # visible and still reveal forward/backward camera motion.
+        margin_x = max(8, int(round((right - left) * 0.35)))
+        margin_y = max(8, int(round((bottom - top) * 0.35)))
+        outer_left = max(0, left - margin_x)
+        outer_right = min(self.image_size[0], right + margin_x)
+        outer_top = max(0, top - margin_y)
+        outer_bottom = min(self.image_size[1], bottom + margin_y)
+        ring_valid = valid[
+            outer_top:outer_bottom,
+            outer_left:outer_right,
+        ].copy()
+        inner_left = left - outer_left
+        inner_right = right - outer_left
+        inner_top = top - outer_top
+        inner_bottom = bottom - outer_top
+        ring_valid[inner_top:inner_bottom, inner_left:inner_right] = False
+        ring_values = points_3d[
+            outer_top:outer_bottom,
+            outer_left:outer_right,
+        ][ring_valid]
+        scale_depth = float(median[2])
+        scale_sample_count = 0
+        if ring_values.shape[0] >= 24:
+            ring_z = ring_values[:, 2]
+            ring_lower, ring_upper = np.percentile(ring_z, (15.0, 85.0))
+            ring_trimmed = ring_z[
+                (ring_z >= ring_lower) & (ring_z <= ring_upper)
+            ]
+            if ring_trimmed.size >= 12:
+                scale_depth = float(np.median(ring_trimmed))
+                scale_sample_count = int(ring_trimmed.size)
+        return StereoBoxMeasurement(
+            xyz=xyz,
+            valid_fraction=valid_fraction,
+            sample_count=int(values.shape[0]),
+            rectified_box=rectified_box,
+            scale_depth=scale_depth,
+            scale_sample_count=scale_sample_count,
+        )
+
+
+class MonocularDepthEstimator:
+    """Estimate a stable shelf-depth signal from one RGB camera frame."""
+
+    def __init__(self, model_name: str) -> None:
+        try:
+            import torch
+            from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+        except ImportError as error:
+            raise RuntimeError(
+                "Monocular depth requires torch and transformers."
+            ) from error
+
+        self.torch = torch
+        if torch.backends.mps.is_available():
+            self.device = torch.device("mps")
+        elif torch.cuda.is_available():
+            self.device = torch.device("cuda")
+        else:
+            self.device = torch.device("cpu")
+        print(f"Loading monocular depth model: {model_name}")
+        load_started_at = time.perf_counter()
+        self.processor = AutoImageProcessor.from_pretrained(model_name)
+        self.model = AutoModelForDepthEstimation.from_pretrained(model_name)
+        self.model = self.model.to(self.device).eval()
+        self.metric = (
+            getattr(self.model.config, "depth_estimation_type", "relative")
+            == "metric"
+        )
+        print(
+            "Monocular depth loaded on "
+            f"{self.device.type} in {time.perf_counter() - load_started_at:.2f}s; "
+            f"output={'metric depth' if self.metric else 'relative inverse depth'}."
+        )
+
+    def measure(
+        self,
+        frame: np.ndarray,
+        box: tuple[int, int, int, int],
+        hand_points: Sequence[tuple[float, float]],
+    ) -> MonocularDepthMeasurement | None:
+        """Infer depth and robustly sample the visible shelf around the box."""
+        started_at = time.perf_counter()
+        height, width = frame.shape[:2]
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        inputs = self.processor(images=rgb, return_tensors="pt")
+        inputs = {
+            name: tensor.to(self.device)
+            for name, tensor in inputs.items()
+        }
+        with self.torch.inference_mode():
+            outputs = self.model(**inputs)
+        processed = self.processor.post_process_depth_estimation(
+            outputs,
+            target_sizes=[(height, width)],
+        )
+        depth = processed[0]["predicted_depth"].detach().float().cpu().numpy()
+        if self.device.type == "mps":
+            self.torch.mps.synchronize()
+        inference_seconds = time.perf_counter() - started_at
+
+        left, top, box_width, box_height = box
+        right = min(width, left + box_width)
+        bottom = min(height, top + box_height)
+        margin_x = max(12, int(round(box_width * 0.45)))
+        margin_y = max(12, int(round(box_height * 0.45)))
+        outer_left = max(0, left - margin_x)
+        outer_right = min(width, right + margin_x)
+        outer_top = max(0, top - margin_y)
+        outer_bottom = min(height, bottom + margin_y)
+        valid = np.isfinite(depth) & (depth > 0.0)
+        ring_valid = valid[
+            outer_top:outer_bottom,
+            outer_left:outer_right,
+        ].copy()
+        ring_valid[
+            max(0, top - outer_top) : max(0, bottom - outer_top),
+            max(0, left - outer_left) : max(0, right - outer_left),
+        ] = False
+
+        # Exclude the MediaPipe hand plus a safety margin so a hand reaching
+        # across the shelf cannot become the depth reference.
+        if len(hand_points) >= 3:
+            hand_mask = np.zeros((height, width), dtype=np.uint8)
+            pixel_points = np.asarray(
+                [
+                    (
+                        int(round(x * (width - 1))),
+                        int(round(y * (height - 1))),
+                    )
+                    for x, y in hand_points
+                ],
+                dtype=np.int32,
+            )
+            hull = cv2.convexHull(pixel_points)
+            cv2.fillConvexPoly(hand_mask, hull, 255)
+            padding = max(9, int(round(min(width, height) * 0.04)))
+            if padding % 2 == 0:
+                padding += 1
+            hand_mask = cv2.dilate(
+                hand_mask,
+                np.ones((padding, padding), dtype=np.uint8),
+            )
+            ring_valid &= (
+                hand_mask[
+                    outer_top:outer_bottom,
+                    outer_left:outer_right,
+                ]
+                == 0
+            )
+
+        ring_depth = depth[
+            outer_top:outer_bottom,
+            outer_left:outer_right,
+        ][ring_valid]
+        if ring_depth.size < 64:
+            return None
+        lower, upper = np.percentile(ring_depth, (15.0, 85.0))
+        trimmed = ring_depth[
+            (ring_depth >= lower) & (ring_depth <= upper)
+        ]
+        if trimmed.size < 32:
+            return None
+        return MonocularDepthMeasurement(
+            signal=float(np.median(trimmed)),
+            valid_fraction=float(trimmed.size / max(1, ring_valid.size)),
+            sample_count=int(trimmed.size),
+            inference_seconds=inference_seconds,
+            metric=self.metric,
+        )
+
+
+class StereoBoxResizer:
+    """Resize one locked target using its calibrated stereo depth change."""
+
+    def __init__(self, smoothing: float = 0.35) -> None:
+        self.smoothing = smoothing
+        self.reset()
+
+    def reset(self) -> None:
+        self.reference_depth: float | None = None
+        self.reference_size: tuple[int, int] | None = None
+        self.scale = 1.0
+
+    def update_depth(
+        self,
+        box: tuple[int, int, int, int],
+        depth: float,
+    ) -> None:
+        if not math.isfinite(depth) or depth <= 0.05:
+            return
+        if self.reference_depth is None or self.reference_size is None:
+            self.reference_depth = depth
+            self.reference_size = (box[2], box[3])
+            self.scale = 1.0
+            print(
+                "Stereo box-size reference locked: "
+                f"depth={depth:.2f}m, box={box[2]}x{box[3]}."
+            )
+            return
+
+        raw_scale = self.reference_depth / depth
+        raw_scale = float(np.clip(raw_scale, 0.45, 2.50))
+        # Limit single-update jumps, which are usually a hand or a bad
+        # disparity patch rather than actual camera motion.
+        lower_step = self.scale * 0.75
+        upper_step = self.scale * 1.25
+        raw_scale = float(np.clip(raw_scale, lower_step, upper_step))
+        if abs(raw_scale - 1.0) < 0.015:
+            raw_scale = 1.0
+        self.scale = (
+            (1.0 - self.smoothing) * self.scale
+            + self.smoothing * raw_scale
+        )
+
+    def update_inverse_depth(
+        self,
+        box: tuple[int, int, int, int],
+        inverse_depth: float,
+    ) -> None:
+        """Update from relative depth, whose value increases when closer."""
+        if not math.isfinite(inverse_depth) or inverse_depth <= 0.0:
+            return
+        if self.reference_depth is None or self.reference_size is None:
+            self.reference_depth = inverse_depth
+            self.reference_size = (box[2], box[3])
+            self.scale = 1.0
+            print(
+                "Monocular box-size reference locked: "
+                f"signal={inverse_depth:.3f}, box={box[2]}x{box[3]}."
+            )
+            return
+        raw_scale = inverse_depth / self.reference_depth
+        raw_scale = float(np.clip(raw_scale, 0.45, 2.50))
+        raw_scale = float(
+            np.clip(raw_scale, self.scale * 0.75, self.scale * 1.25)
+        )
+        if abs(raw_scale - 1.0) < 0.015:
+            raw_scale = 1.0
+        self.scale = (
+            (1.0 - self.smoothing) * self.scale
+            + self.smoothing * raw_scale
+        )
+
+    def apply(
+        self,
+        box: tuple[int, int, int, int],
+        frame_width: int,
+        frame_height: int,
+    ) -> tuple[int, int, int, int]:
+        if self.reference_size is None:
+            return box
+        left, top, box_width, box_height = box
+        center_x = left + box_width * 0.5
+        center_y = top + box_height * 0.5
+        scaled_width = max(2, int(round(self.reference_size[0] * self.scale)))
+        scaled_height = max(2, int(round(self.reference_size[1] * self.scale)))
+        scaled_width = min(scaled_width, frame_width)
+        scaled_height = min(scaled_height, frame_height)
+        scaled_left = int(round(center_x - scaled_width * 0.5))
+        scaled_top = int(round(center_y - scaled_height * 0.5))
+        scaled_left = max(0, min(scaled_left, frame_width - scaled_width))
+        scaled_top = max(0, min(scaled_top, frame_height - scaled_height))
+        return scaled_left, scaled_top, scaled_width, scaled_height
+
+
+class OpenCvObjectTracker:
+    """Track one immutable Qwen-selected target between camera frames."""
+
+    _FACTORY_NAMES = {
+        "csrt": "TrackerCSRT_create",
+        "kcf": "TrackerKCF_create",
+        "mil": "TrackerMIL_create",
+    }
+
+    def __init__(self, preferred_algorithm: str) -> None:
+        preferred = preferred_algorithm.casefold()
+        if preferred not in self._FACTORY_NAMES:
+            raise ValueError(f"Unsupported OpenCV tracker: {preferred_algorithm}")
+        fallback_order = [preferred]
+        fallback_order.extend(
+            name for name in ("csrt", "kcf", "mil") if name != preferred
+        )
+        self.algorithm, self._factory = self._resolve_factory(fallback_order)
+        self._tracker = None
+
+    @classmethod
+    def _resolve_factory(cls, algorithms: Sequence[str]):
+        legacy_module = getattr(cv2, "legacy", None)
+        for algorithm in algorithms:
+            factory_name = cls._FACTORY_NAMES[algorithm]
+            factory = getattr(cv2, factory_name, None)
+            if callable(factory):
+                return algorithm, factory
+            legacy_factory = getattr(legacy_module, factory_name, None)
+            if callable(legacy_factory):
+                return algorithm, legacy_factory
+        raise RuntimeError(
+            "This OpenCV build does not include CSRT, KCF, or MIL tracking. "
+            "Install opencv-contrib-python."
+        )
+
+    def initialize(
+        self,
+        frame: np.ndarray,
+        box: tuple[int, int, int, int],
+    ) -> None:
+        """Initialize a fresh tracker on the detector's original frame."""
+        self._tracker = self._factory()
+        initialized = self._tracker.init(frame, tuple(int(value) for value in box))
+        # Some OpenCV Python bindings return None on success; others return bool.
+        if initialized is False:
+            self._tracker = None
+            raise RuntimeError(
+                f"OpenCV {self.algorithm.upper()} tracker could not initialize"
+            )
+
+    def update(
+        self,
+        frame: np.ndarray,
+    ) -> tuple[int, int, int, int] | None:
+        """Return the updated, clipped box or None when tracking is lost."""
+        if self._tracker is None:
+            return None
+        tracked, raw_box = self._tracker.update(frame)
+        if not tracked:
+            return None
+        values = tuple(float(value) for value in raw_box)
+        if len(values) != 4 or not all(math.isfinite(value) for value in values):
+            return None
+        left_float, top_float, width_float, height_float = values
+        if width_float < 2.0 or height_float < 2.0:
+            return None
+
+        frame_height, frame_width = frame.shape[:2]
+        left = max(0, min(int(round(left_float)), frame_width - 2))
+        top = max(0, min(int(round(top_float)), frame_height - 2))
+        right = max(
+            left + 2,
+            min(int(round(left_float + width_float)), frame_width),
+        )
+        bottom = max(
+            top + 2,
+            min(int(round(top_float + height_float)), frame_height),
+        )
+        return left, top, right - left, bottom - top
+
+
+class AnchorMotionCompensator:
+    """Project a locked target box using nearby stationary image features."""
+
+    def __init__(self) -> None:
+        self._previous_gray: np.ndarray | None = None
+        self._current_points: np.ndarray | None = None
+        self._reference_points: np.ndarray | None = None
+        self.reference_box: tuple[int, int, int, int] | None = None
+        self.last_inlier_count = 0
+        self.last_scale: float | None = None
+
+    @staticmethod
+    def _mask_for_target(
+        gray: np.ndarray,
+        target_box: tuple[int, int, int, int],
+        hand_landmarks: Sequence | None,
+        local_only: bool,
+    ) -> np.ndarray:
+        frame_height, frame_width = gray.shape[:2]
+        left, top, box_width, box_height = target_box
+        mask = np.zeros_like(gray, dtype=np.uint8)
+        if local_only:
+            # Prefer shelf features near—and therefore usually at a similar
+            # depth to—the product. The target itself is excluded below.
+            region_left = max(0, left - box_width)
+            region_top = max(0, top - box_height)
+            region_right = min(frame_width, left + 2 * box_width)
+            region_bottom = min(frame_height, top + 2 * box_height)
+            cv2.rectangle(
+                mask,
+                (region_left, region_top),
+                (region_right, region_bottom),
+                255,
+                -1,
+            )
+        else:
+            mask.fill(255)
+
+        target_padding = max(4, int(round(0.08 * max(box_width, box_height))))
+        cv2.rectangle(
+            mask,
+            (
+                max(0, left - target_padding),
+                max(0, top - target_padding),
+            ),
+            (
+                min(frame_width - 1, left + box_width + target_padding),
+                min(frame_height - 1, top + box_height + target_padding),
+            ),
+            0,
+            -1,
+        )
+        if hand_landmarks:
+            hand_points = np.array(
+                [
+                    (
+                        int(round(
+                            min(max(float(landmark.x), 0.0), 1.0)
+                            * (frame_width - 1)
+                        )),
+                        int(round(
+                            min(max(float(landmark.y), 0.0), 1.0)
+                            * (frame_height - 1)
+                        )),
+                    )
+                    for landmark in hand_landmarks
+                ],
+                dtype=np.int32,
+            )
+            if len(hand_points) >= 3:
+                hull = cv2.convexHull(hand_points)
+                cv2.fillConvexPoly(mask, hull, 0)
+        return mask
+
+    def _detect_points(
+        self,
+        gray: np.ndarray,
+        target_box: tuple[int, int, int, int],
+        hand_landmarks: Sequence | None,
+    ) -> np.ndarray | None:
+        for local_only in (True, False):
+            mask = self._mask_for_target(
+                gray,
+                target_box,
+                hand_landmarks,
+                local_only,
+            )
+            points = cv2.goodFeaturesToTrack(
+                gray,
+                maxCorners=ANCHOR_MAX_CORNERS,
+                qualityLevel=ANCHOR_QUALITY_LEVEL,
+                minDistance=ANCHOR_MIN_DISTANCE,
+                mask=mask,
+                blockSize=7,
+                useHarrisDetector=False,
+            )
+            if points is not None and len(points) >= ANCHOR_MIN_POINTS:
+                return points.astype(np.float32)
+        return None
+
+    def checkpoint(
+        self,
+        frame: np.ndarray,
+        target_box: tuple[int, int, int, int],
+        hand_landmarks: Sequence | None,
+    ) -> int:
+        """Rebase valid anchors, detecting replacements only when necessary."""
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+        # Optical flow has already carried these points into the current
+        # frame. Keep that same physical set so the debug dots and motion
+        # estimate remain stable instead of selecting unrelated corners every
+        # frame. Re-detection is reserved for an invalid or depleted set.
+        if (
+            self._current_points is not None
+            and len(self._current_points) >= ANCHOR_MIN_POINTS
+            and self.last_scale is not None
+        ):
+            self._previous_gray = gray
+            self._reference_points = self._current_points.copy()
+            self.reference_box = target_box
+            self.last_inlier_count = len(self._current_points)
+            self.last_scale = 1.0
+            return self.last_inlier_count
+
+        points = self._detect_points(gray, target_box, hand_landmarks)
+        if points is None:
+            # A texture-poor frame (for example, a product against a blank
+            # wall) cannot provide a safe replacement set.
+            self._previous_gray = gray
+            self._current_points = None
+            self._reference_points = None
+            self.reference_box = target_box
+            self.last_inlier_count = 0
+            self.last_scale = None
+            return 0
+        self._previous_gray = gray
+        self._current_points = points
+        self._reference_points = points.copy()
+        self.reference_box = target_box
+        self.last_inlier_count = len(points)
+        self.last_scale = 1.0
+        return self.last_inlier_count
+
+    def update(self, frame: np.ndarray) -> np.ndarray | None:
+        """Return an affine transform from the last visible frame to now."""
+        if (
+            self._previous_gray is None
+            or self._current_points is None
+            or self._reference_points is None
+            or len(self._current_points) < ANCHOR_MIN_POINTS
+        ):
+            self.last_inlier_count = 0
+            self.last_scale = None
+            return None
+
+        current_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        next_points, status, errors = cv2.calcOpticalFlowPyrLK(
+            self._previous_gray,
+            current_gray,
+            self._current_points,
+            None,
+            winSize=(21, 21),
+            maxLevel=3,
+            criteria=(
+                cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
+                30,
+                0.01,
+            ),
+        )
+        self._previous_gray = current_gray
+        if next_points is None or status is None:
+            self.last_inlier_count = 0
+            self.last_scale = None
+            return None
+
+        valid = status.reshape(-1).astype(bool)
+        if errors is not None:
+            flat_errors = errors.reshape(-1)
+            valid &= np.isfinite(flat_errors)
+            valid &= flat_errors <= ANCHOR_MAX_FLOW_ERROR
+        valid &= np.all(np.isfinite(next_points.reshape(-1, 2)), axis=1)
+        if int(np.count_nonzero(valid)) < ANCHOR_MIN_POINTS:
+            self.last_inlier_count = int(np.count_nonzero(valid))
+            self.last_scale = None
+            return None
+
+        current_valid = next_points.reshape(-1, 2)[valid]
+        reference_valid = self._reference_points.reshape(-1, 2)[valid]
+        matrix, inlier_mask = cv2.estimateAffinePartial2D(
+            reference_valid,
+            current_valid,
+            method=cv2.RANSAC,
+            ransacReprojThreshold=3.0,
+            maxIters=2000,
+            confidence=0.99,
+            refineIters=10,
+        )
+        if matrix is None or inlier_mask is None:
+            self.last_inlier_count = 0
+            self.last_scale = None
+            return None
+        inliers = inlier_mask.reshape(-1).astype(bool)
+        self.last_inlier_count = int(np.count_nonzero(inliers))
+        if self.last_inlier_count < ANCHOR_MIN_POINTS:
+            self.last_scale = None
+            return None
+
+        matrix = np.asarray(matrix, dtype=np.float64)
+        if matrix.shape != (2, 3) or not np.all(np.isfinite(matrix)):
+            self.last_scale = None
+            return None
+        scale = math.sqrt(abs(float(np.linalg.det(matrix[:, :2]))))
+        frame_height, frame_width = current_gray.shape[:2]
+        translation = math.hypot(float(matrix[0, 2]), float(matrix[1, 2]))
+        if not 0.5 <= scale <= 2.0 or translation > math.hypot(
+            frame_width,
+            frame_height,
+        ):
+            self.last_scale = None
+            return None
+
+        # Keep only consistent tracks so a moving hand or screen cannot become
+        # the proxy for the stationary shelf.
+        self._current_points = current_valid[inliers].reshape(-1, 1, 2)
+        self._reference_points = reference_valid[inliers].reshape(-1, 1, 2)
+        self.last_scale = scale
+        return matrix
+
+    def current_points(self) -> tuple[tuple[float, float], ...]:
+        """Return a read-only snapshot of the anchor locations for debugging."""
+        if self._current_points is None:
+            return ()
+        return tuple(
+            (float(point[0]), float(point[1]))
+            for point in self._current_points.reshape(-1, 2)
+        )
+
+    @staticmethod
+    def project_box(
+        box: tuple[int, int, int, int],
+        matrix: np.ndarray,
+        frame_width: int,
+        frame_height: int,
+    ) -> tuple[int, int, int, int] | None:
+        """Transform four box corners and return a clipped axis-aligned box."""
+        left, top, box_width, box_height = box
+        corners = np.array(
+            [
+                [left, top],
+                [left + box_width, top],
+                [left + box_width, top + box_height],
+                [left, top + box_height],
+            ],
+            dtype=np.float64,
+        )
+        homogeneous = np.column_stack((corners, np.ones(4, dtype=np.float64)))
+        transformed = homogeneous @ matrix.T
+        if not np.all(np.isfinite(transformed)):
+            return None
+        new_left = max(0, min(int(math.floor(np.min(transformed[:, 0]))), frame_width - 2))
+        new_top = max(0, min(int(math.floor(np.min(transformed[:, 1]))), frame_height - 2))
+        new_right = max(
+            new_left + 2,
+            min(int(math.ceil(np.max(transformed[:, 0]))), frame_width),
+        )
+        new_bottom = max(
+            new_top + 2,
+            min(int(math.ceil(np.max(transformed[:, 1]))), frame_height),
+        )
+        return new_left, new_top, new_right - new_left, new_bottom - new_top
 
 
 class GuidanceSpeaker:
@@ -1271,6 +2155,54 @@ def select_foreground_hand(
     return selected_index, selected_size
 
 
+def hand_overlaps_object(
+    image_landmarks: Sequence,
+    object_box: tuple[int, int, int, int],
+    frame_width: int,
+    frame_height: int,
+) -> bool:
+    """Return whether the tracked product is substantially covered by a hand."""
+    if not image_landmarks:
+        return False
+
+    points = np.array(
+        [
+            (
+                min(max(float(landmark.x), 0.0), 1.0) * frame_width,
+                min(max(float(landmark.y), 0.0), 1.0) * frame_height,
+            )
+            for landmark in image_landmarks
+        ],
+        dtype=np.float64,
+    )
+    padding = 0.02 * min(frame_width, frame_height)
+    hand_left = max(0.0, float(np.min(points[:, 0])) - padding)
+    hand_top = max(0.0, float(np.min(points[:, 1])) - padding)
+    hand_right = min(
+        float(frame_width),
+        float(np.max(points[:, 0])) + padding,
+    )
+    hand_bottom = min(
+        float(frame_height),
+        float(np.max(points[:, 1])) + padding,
+    )
+
+    object_left, object_top, object_width, object_height = object_box
+    object_right = object_left + object_width
+    object_bottom = object_top + object_height
+    intersection_width = max(
+        0.0,
+        min(hand_right, object_right) - max(hand_left, object_left),
+    )
+    intersection_height = max(
+        0.0,
+        min(hand_bottom, object_bottom) - max(hand_top, object_top),
+    )
+    intersection_area = intersection_width * intersection_height
+    object_area = float(max(1, object_width * object_height))
+    return intersection_area / object_area >= HAND_OBJECT_OCCLUSION_FRACTION
+
+
 def palm_center_normalized(image_landmarks: Sequence) -> np.ndarray:
     """Return the 2-D palm center as normalized image coordinates."""
     return np.mean(
@@ -1481,6 +2413,21 @@ def _display_object_center(
     return left + box_width // 2, top + box_height // 2
 
 
+def box_frame_size_fraction(
+    box: tuple[int, int, int, int],
+    frame_width: int,
+    frame_height: int,
+) -> float:
+    """Return the larger box-to-frame dimension ratio."""
+    if frame_width <= 0 or frame_height <= 0:
+        return 0.0
+    _, _, box_width, box_height = box
+    return max(
+        max(0, box_width) / frame_width,
+        max(0, box_height) / frame_height,
+    )
+
+
 def guidance_text(
     palm_center: tuple[int, int],
     object_center: tuple[int, int],
@@ -1656,6 +2603,24 @@ def draw_object_box(
     )
 
 
+def draw_anchor_points(
+    frame: np.ndarray,
+    points: Sequence[tuple[float, float]],
+    mirrored: bool,
+) -> None:
+    """Draw optical-flow shelf anchors inside the camera-only debug view."""
+    frame_height, frame_width = frame.shape[:2]
+    for point_x, point_y in points:
+        x = int(round(point_x))
+        y = int(round(point_y))
+        if mirrored:
+            x = frame_width - 1 - x
+        if not 0 <= x < frame_width or not 0 <= y < frame_height:
+            continue
+        cv2.circle(frame, (x, y), 4, (20, 20, 20), -1, cv2.LINE_AA)
+        cv2.circle(frame, (x, y), 2, (255, 255, 0), -1, cv2.LINE_AA)
+
+
 def draw_optical_center(frame: np.ndarray) -> None:
     """Draw the image principal point assumed by the camera model."""
     height, width = frame.shape[:2]
@@ -1724,7 +2689,173 @@ def parse_args() -> argparse.Namespace:
         "--camera",
         type=int,
         default=None,
-        help="Override the default Logitech camera index",
+        help=(
+            "Override the main camera index; stereo mode normally identifies "
+            "the Anker automatically"
+        ),
+    )
+    parser.add_argument(
+        "--stereo-depth",
+        action="store_true",
+        help=(
+            "Use the calibrated Anker-main/Logitech-right pair to measure "
+            "Qwen bounding boxes"
+        ),
+    )
+    parser.add_argument(
+        "--stereo-freeze-box",
+        action="store_true",
+        help=(
+            "Stereo resize test: freeze the first Qwen box center, disable "
+            "CSRT and anchors, and let stereo change only its size"
+        ),
+    )
+    parser.add_argument(
+        "--stereo-camera",
+        default="auto",
+        help="Stereo/right camera index or 'auto' for Logitech name matching",
+    )
+    parser.add_argument(
+        "--stereo-calibration",
+        type=Path,
+        default=DEFAULT_STEREO_CALIBRATION_PATH,
+        help="Path to stereo_calibration.npz",
+    )
+    parser.add_argument(
+        "--stereo-num-disparities",
+        type=int,
+        default=DEFAULT_STEREO_NUM_DISPARITIES,
+        help="StereoSGBM disparity range; must be divisible by 16",
+    )
+    parser.add_argument(
+        "--stereo-block-size",
+        type=int,
+        default=DEFAULT_STEREO_BLOCK_SIZE,
+        help="StereoSGBM odd block size of at least 3",
+    )
+    parser.add_argument(
+        "--stereo-maximum-depth",
+        type=float,
+        default=DEFAULT_STEREO_MAXIMUM_DEPTH,
+        help="Maximum accepted stereo depth in meters",
+    )
+    parser.add_argument(
+        "--stereo-every",
+        type=int,
+        default=DEFAULT_STEREO_INTERVAL,
+        help="Measure the tracked object every N frames (default: 2)",
+    )
+    parser.add_argument(
+        "--monocular-depth",
+        action="store_true",
+        help=(
+            "Freeze the first Qwen box center and resize it using single-camera "
+            "Depth Anything V2 estimates; CSRT and anchors are disabled"
+        ),
+    )
+    parser.add_argument(
+        "--monocular-depth-model",
+        default=DEFAULT_MONOCULAR_DEPTH_MODEL,
+        help="Hugging Face monocular-depth model checkpoint",
+    )
+    parser.add_argument(
+        "--monocular-depth-every",
+        type=int,
+        default=DEFAULT_MONOCULAR_DEPTH_INTERVAL,
+        help="Run monocular depth every N camera frames (default: 3)",
+    )
+    parser.add_argument(
+        "--initial-depth",
+        choices=("off", "monocular", "ultrasonic", "fused"),
+        default="off",
+        help=(
+            "One-shot metric depth for the original Qwen target frame; "
+            "choose monocular, ultrasonic, or fused (default: off)"
+        ),
+    )
+    parser.add_argument(
+        "--initial-depth-model",
+        default=DEFAULT_METRIC_MONOCULAR_MODEL,
+        help="Metric monocular checkpoint used by --initial-depth monocular",
+    )
+    parser.add_argument(
+        "--initial-depth-maximum",
+        type=float,
+        default=5.0,
+        help="Maximum accepted initial monocular target depth in meters",
+    )
+    parser.add_argument(
+        "--ultrasonic-port",
+        default=None,
+        help=(
+            "Ultrasonic controller serial port; omitted means the live IMU "
+            "stream when VIO is enabled, otherwise automatic port detection"
+        ),
+    )
+    parser.add_argument(
+        "--ultrasonic-baud",
+        type=int,
+        default=DEFAULT_ULTRASONIC_BAUD,
+        help="Ultrasonic serial baud rate (default: 9600)",
+    )
+    parser.add_argument(
+        "--ultrasonic-role",
+        choices=("shelf", "target"),
+        default="shelf",
+        help=(
+            "Whether the ultrasonic beam measures the shelf plane or the "
+            "target itself in fused mode (default: shelf)"
+        ),
+    )
+    parser.add_argument(
+        "--vio-source",
+        choices=("off", "live", "replay", "identity", "camera"),
+        default="off",
+        help=(
+            "Camera pose source for delayed-detection compensation: live "
+            "camera+IMU VIO, depth-assisted camera-only odometry, CSV replay, "
+            "identity test poses, or off (default)"
+        ),
+    )
+    parser.add_argument(
+        "--imu-port",
+        default=None,
+        help="USB/Bluetooth IMU serial port; auto-detected when omitted",
+    )
+    parser.add_argument(
+        "--imu-baud",
+        type=int,
+        default=DEFAULT_IMU_BAUD,
+        help="IMU serial baud rate (team firmware default: 9600)",
+    )
+    parser.add_argument(
+        "--vio-replay",
+        type=Path,
+        default=None,
+        help=(
+            "CSV pose recording for --vio-source replay; columns are "
+            "timestamp,x,y,z,qx,qy,qz,qw"
+        ),
+    )
+    parser.add_argument(
+        "--no-redetect",
+        action="store_true",
+        help=(
+            "Testing mode: keep the first successful object detection locked "
+            "for the rest of the run, even after the hand leaves the frame "
+            "or camera tracking is lost"
+        ),
+    )
+    parser.add_argument(
+        "--close-range-lock-fraction",
+        type=float,
+        default=DEFAULT_CLOSE_RANGE_LOCK_FRACTION,
+        help=(
+            "Arm a fallback once the projected box width or height reaches "
+            "this fraction of the frame; live VIO keeps priority, but its "
+            "last good box is held instead of redetecting during later "
+            "tracking loss (default: 0.55)"
+        ),
     )
     parser.add_argument(
         "--camera-facing",
@@ -1791,6 +2922,15 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=DEFAULT_OBJECT_DETECTION_INTERVAL,
         help="Run object detection every N camera frames (default: 3)",
+    )
+    parser.add_argument(
+        "--object-tracker",
+        choices=("csrt", "kcf", "mil"),
+        default=DEFAULT_OBJECT_TRACKER,
+        help=(
+            "OpenCV tracker used after the first verified detection; CSRT is "
+            "the default and KCF is a faster alternative"
+        ),
     )
     parser.add_argument(
         "--qwen-backend",
@@ -1931,6 +3071,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--min-guidance-radius",
+        type=int,
+        default=DEFAULT_MINIMUM_GUIDANCE_RADIUS_PIXELS,
+        help=(
+            "Minimum alignment radius in pixels after depth-based resizing "
+            "(default: 60)"
+        ),
+    )
+    parser.add_argument(
         "--speak-guidance",
         action="store_true",
         help="Speak guidance changes asynchronously using pyttsx3",
@@ -2023,8 +3172,56 @@ def parse_args() -> argparse.Namespace:
         parser.error("--remote-url is required with --object-detector remote")
     if not 0.0 < args.guidance_radius <= 0.5:
         parser.error("--guidance-radius must be greater than 0 and at most 0.5")
+    if args.min_guidance_radius <= 0:
+        parser.error("--min-guidance-radius must be greater than zero")
+    if not 0.0 < args.close_range_lock_fraction <= 1.0:
+        parser.error(
+            "--close-range-lock-fraction must be greater than 0 and at most 1"
+        )
     if args.camera is not None and args.camera < 0:
         parser.error("--camera must be zero or greater")
+    try:
+        args.stereo_camera = parse_camera_selector(args.stereo_camera)
+    except ValueError as error:
+        parser.error(str(error))
+    if (
+        args.stereo_num_disparities <= 0
+        or args.stereo_num_disparities % 16 != 0
+    ):
+        parser.error("--stereo-num-disparities must be a positive multiple of 16")
+    if args.stereo_block_size < 3 or args.stereo_block_size % 2 == 0:
+        parser.error("--stereo-block-size must be an odd integer of at least 3")
+    if args.stereo_maximum_depth <= 0.0:
+        parser.error("--stereo-maximum-depth must be positive")
+    if args.stereo_every <= 0:
+        parser.error("--stereo-every must be positive")
+    if args.stereo_freeze_box and not args.stereo_depth:
+        parser.error("--stereo-freeze-box requires --stereo-depth")
+    if args.monocular_depth and args.stereo_depth:
+        parser.error("--monocular-depth and --stereo-depth are mutually exclusive")
+    if args.monocular_depth and args.initial_depth != "off":
+        parser.error(
+            "--monocular-depth is the legacy continuous resize experiment; "
+            "do not combine it with --initial-depth"
+        )
+    if args.monocular_depth_every <= 0:
+        parser.error("--monocular-depth-every must be positive")
+    if args.initial_depth_maximum <= 0.10:
+        parser.error("--initial-depth-maximum must be greater than 0.10 meters")
+    if args.ultrasonic_baud <= 0:
+        parser.error("--ultrasonic-baud must be positive")
+    if args.imu_baud <= 0:
+        parser.error("--imu-baud must be positive")
+    if args.vio_source == "replay" and args.vio_replay is None:
+        parser.error("--vio-replay is required with --vio-source replay")
+    if args.vio_source == "camera" and args.initial_depth not in (
+        "monocular",
+        "fused",
+    ):
+        parser.error(
+            "--vio-source camera requires --initial-depth monocular or fused "
+            "so reference features have metric depth"
+        )
     return args
 
 
@@ -2122,6 +3319,53 @@ def main() -> None:
         )
         print(f"Laptop debug preview: {remote_preview_url}")
 
+    monocular_depth_estimator: MonocularDepthEstimator | None = None
+    if args.monocular_depth:
+        try:
+            monocular_depth_estimator = MonocularDepthEstimator(
+                args.monocular_depth_model
+            )
+        except Exception as error:
+            raise SystemExit(
+                f"Could not initialize monocular depth:\n{error}"
+            ) from error
+
+    initial_depth_provider: InitialDepthProvider | None = None
+    ultrasonic_buffer: UltrasonicBuffer | None = None
+    if args.initial_depth in ("ultrasonic", "fused"):
+        ultrasonic_buffer = UltrasonicBuffer()
+    if args.initial_depth != "off":
+        try:
+            ultrasonic_provider = None
+            if ultrasonic_buffer is not None:
+                ultrasonic_provider = UltrasonicInitialDepthProvider(
+                    ultrasonic_buffer,
+                    maximum_depth_m=args.initial_depth_maximum,
+                )
+            if args.initial_depth == "monocular":
+                initial_depth_provider = MonocularInitialDepthProvider(
+                    model_name=args.initial_depth_model,
+                    maximum_depth_m=args.initial_depth_maximum,
+                )
+            elif args.initial_depth == "ultrasonic":
+                initial_depth_provider = ultrasonic_provider
+            elif args.initial_depth == "fused":
+                monocular_provider = MonocularInitialDepthProvider(
+                    model_name=args.initial_depth_model,
+                    maximum_depth_m=args.initial_depth_maximum,
+                )
+                if ultrasonic_provider is None:
+                    raise RuntimeError("Fused depth requires ultrasonic input")
+                initial_depth_provider = FusedInitialDepthProvider(
+                    monocular_provider,
+                    ultrasonic_provider,
+                    ultrasonic_role=args.ultrasonic_role,
+                )
+        except Exception as error:
+            raise SystemExit(
+                f"Could not initialize {args.initial_depth} initial depth:\n{error}"
+            ) from error
+
     options = vision.HandLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_path=str(hand_model_path)),
         running_mode=vision.RunningMode.VIDEO,
@@ -2131,46 +3375,173 @@ def main() -> None:
         min_tracking_confidence=0.5,
     )
 
-    if args.computer == "pi":
-        camera_index = (
-            PI_LOGITECH_CAMERA_INDEX if args.camera is None else args.camera
+    stereo_estimator: StereoBoxDepthEstimator | None = None
+    stereo_capture: cv2.VideoCapture | None = None
+    if args.stereo_depth:
+        if args.computer != "laptop" or platform.system() != "Darwin":
+            raise SystemExit(
+                "Automatic Anker/Logitech stereo identification is currently "
+                "implemented for the macOS laptop test path."
+            )
+        try:
+            stereo_estimator = StereoBoxDepthEstimator(
+                args.stereo_calibration.expanduser().resolve(),
+                args.stereo_num_disparities,
+                args.stereo_block_size,
+                args.stereo_maximum_depth,
+            )
+            camera_inventory = macos_camera_inventory()
+            automatic_main_index, automatic_stereo_index = (
+                choose_uncalibrated_pair(camera_inventory)
+            )
+            camera_index = (
+                automatic_main_index if args.camera is None else args.camera
+            )
+            stereo_camera_index = (
+                automatic_stereo_index
+                if args.stereo_camera is None
+                else args.stereo_camera
+            )
+            if camera_index == stereo_camera_index:
+                raise RuntimeError(
+                    "Main and stereo cameras resolved to the same index."
+                )
+            capture_width, capture_height = stereo_estimator.image_size
+            capture = open_stereo_camera(
+                camera_index,
+                capture_width,
+                capture_height,
+                LOGITECH_FRAME_RATE,
+            )
+            try:
+                stereo_capture = open_stereo_camera(
+                    stereo_camera_index,
+                    capture_width,
+                    capture_height,
+                    LOGITECH_FRAME_RATE,
+                )
+            except Exception:
+                capture.release()
+                raise
+        except Exception as error:
+            raise SystemExit(f"Could not initialize stereo depth:\n{error}") from error
+        main_name = next(
+            (
+                camera.name
+                for camera in camera_inventory
+                if camera.index == camera_index
+            ),
+            "Anker main",
         )
-        camera_backend = cv2.CAP_V4L2
-        backend_name = "V4L2"
+        stereo_name = next(
+            (
+                camera.name
+                for camera in camera_inventory
+                if camera.index == stereo_camera_index
+            ),
+            "Logitech stereo",
+        )
+        print(f"Stereo main/left: index {camera_index} ({main_name}).")
+        print(
+            f"Stereo auxiliary/right: index {stereo_camera_index} "
+            f"({stereo_name})."
+        )
+        print(
+            f"Stereo box depth enabled through "
+            f"{args.stereo_maximum_depth:.1f} m."
+        )
+        if args.stereo_freeze_box:
+            print(
+                "Stereo resize test enabled: the first Qwen box center is "
+                "frozen; CSRT and anchor tracking are disabled."
+            )
     else:
-        camera_index = (
-            LAPTOP_LOGITECH_CAMERA_INDEX if args.camera is None else args.camera
-        )
-        camera_backend = cv2.CAP_AVFOUNDATION
-        backend_name = "AVFoundation"
+        if args.computer == "pi":
+            camera_index = (
+                PI_LOGITECH_CAMERA_INDEX if args.camera is None else args.camera
+            )
+            camera_backend = cv2.CAP_V4L2
+            backend_name = "V4L2"
+            camera_label = "Logitech"
+        elif args.monocular_depth and platform.system() == "Darwin":
+            inventory = macos_camera_inventory()
+            anker_cameras = tuple(
+                camera
+                for camera in inventory
+                if "anker" in camera.name.casefold()
+            )
+            if args.camera is not None:
+                camera_index = args.camera
+                camera_label = "selected main"
+            elif len(anker_cameras) == 1:
+                camera_index = anker_cameras[0].index
+                camera_label = anker_cameras[0].name
+            else:
+                names = ", ".join(
+                    f"{camera.index}:{camera.name}" for camera in inventory
+                ) or "none"
+                raise SystemExit(
+                    "Monocular depth could not uniquely identify the Anker "
+                    f"main camera. Cameras found: {names}. Use --camera N."
+                )
+            camera_backend = cv2.CAP_AVFOUNDATION
+            backend_name = "AVFoundation"
+        else:
+            camera_index = (
+                LAPTOP_LOGITECH_CAMERA_INDEX if args.camera is None else args.camera
+            )
+            camera_backend = cv2.CAP_AVFOUNDATION
+            backend_name = "AVFoundation"
+            camera_label = "Logitech"
 
-    capture = cv2.VideoCapture(camera_index, camera_backend)
-    if not capture.isOpened():
-        raise SystemExit(
-            f"Could not open the Logitech camera at index {camera_index} "
-            f"using {backend_name}.\n"
-            "Check the USB connection or override the index with --camera N."
-        )
+        capture = cv2.VideoCapture(camera_index, camera_backend)
+        if not capture.isOpened():
+            raise SystemExit(
+                f"Could not open the {camera_label} camera at index {camera_index} "
+                f"using {backend_name}.\n"
+                "Check the USB connection or override the index with --camera N."
+            )
 
-    if args.computer == "pi":
-        capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    capture.set(cv2.CAP_PROP_FRAME_WIDTH, LOGITECH_FRAME_WIDTH)
-    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, LOGITECH_FRAME_HEIGHT)
-    capture.set(cv2.CAP_PROP_FPS, LOGITECH_FRAME_RATE)
-    print(
-        f"Using Logitech camera index {camera_index} on {args.computer} "
-        f"via {backend_name}."
-    )
-    if target_width_meters is None:
+        if args.computer == "pi":
+            capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, LOGITECH_FRAME_WIDTH)
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, LOGITECH_FRAME_HEIGHT)
+        capture.set(cv2.CAP_PROP_FPS, LOGITECH_FRAME_RATE)
+        print(
+            f"Using {camera_label} camera index {camera_index} on {args.computer} "
+            f"via {backend_name}."
+        )
+    if target_width_meters is None and not args.stereo_depth:
         print(f"Target: {target_name}; object XYZ disabled (no width supplied).")
+    elif target_width_meters is None:
+        print(f"Target: {target_name}; object XYZ supplied by stereo depth.")
     else:
         print(
             f"Target: {target_name}; known width: "
             f"{target_width_meters * 100.0:.1f} cm."
         )
     print("XYZ convention: +X left, +Y up, +Z forward; units are meters.")
-    print("Depth is estimated from a monocular camera and is not safety-grade.")
+    if args.stereo_depth:
+        print("Object depth is measured from calibrated stereo disparity.")
+    elif args.monocular_depth:
+        print(
+            "Monocular resize test enabled: the first Qwen box center is "
+            "frozen; CSRT and anchors are disabled."
+        )
+    else:
+        print("Depth is estimated from a monocular camera and is not safety-grade.")
+    if initial_depth_provider is not None:
+        print(
+            f"One-shot {args.initial_depth} initial depth enabled; the estimate "
+            "uses the original Qwen target and does not redetect it."
+        )
+        if args.initial_depth == "fused":
+            print(
+                "Fusion uses ultrasonic distance as a "
+                f"{args.ultrasonic_role} measurement and falls back safely "
+                "when the sensor data is stale, unstable, or inconsistent."
+            )
     if args.print_xyz:
         print(
             "timestamp_ms,palm_x,palm_y,palm_z,object_x,object_y,object_z,"
@@ -2183,12 +3554,22 @@ def main() -> None:
     window_name = f"Palm and Object Detection - {target_name}"
     consecutive_camera_failures = 0
     mirrored_display = args.camera_facing == "user" and not args.no_mirror
+    status_panel_height = STATUS_PANEL_HEIGHT
     frame_number = 0
     object_detection: ObjectDetection | None = None
     object_visible = False
     object_detector_error: str | None = None
     object_search_enabled = True
+    object_tracker: OpenCvObjectTracker | None = None
+    object_tracker_lost = False
+    anchor_motion = AnchorMotionCompensator()
+    anchor_only_after_occlusion = False
+    object_occlusion_active = False
+    consecutive_occlusion_clear_frames = 0
+    consecutive_anchor_failures = 0
     previous_hand_visible = False
+    hand_seen_since_object_lock = False
+    consecutive_hand_missing_frames = 0
     hand_missing_with_object_started_at: float | None = None
     object_executor = ThreadPoolExecutor(
         max_workers=1,
@@ -2196,14 +3577,55 @@ def main() -> None:
     )
     object_future: Future[ObjectDetection | None] | None = None
     object_detection_started_at: float | None = None
+    object_detection_capture_frame: np.ndarray | None = None
+    object_detection_depth_frames: list[np.ndarray] = []
+    object_detection_capture_pose: VioPose | None = None
+    object_lock_capture_pose: VioPose | None = None
+    object_lock_initial_box: tuple[int, int, int, int] | None = None
+    object_lock_camera_matrix: np.ndarray | None = None
+    object_lock_confidence: float | None = None
     slow_warning_announced_for_request = False
     object_has_been_locked = False
+    target_radius_reference_size: tuple[int, int] | None = None
     consecutive_object_misses = 0
     rescan_next_frame = False
     last_detection_reason: str | None = None
     last_detection_latency_seconds: float | None = None
     last_server_latency_seconds: float | None = None
     last_round_trip_seconds: float | None = None
+    stereo_box_measurement: StereoBoxMeasurement | None = None
+    stereo_box_resizer = StereoBoxResizer()
+    last_stereo_error: str | None = None
+    monocular_depth_executor: ThreadPoolExecutor | None = None
+    monocular_depth_future: Future[MonocularDepthMeasurement | None] | None = None
+    monocular_depth_measurement: MonocularDepthMeasurement | None = None
+    monocular_box_resizer = StereoBoxResizer()
+    last_monocular_depth_error: str | None = None
+    if monocular_depth_estimator is not None:
+        monocular_depth_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="monocular-depth",
+        )
+    initial_depth_executor: ThreadPoolExecutor | None = None
+    initial_depth_future: Future[InitialDepthEstimate | None] | None = None
+    initial_depth_estimate: InitialDepthEstimate | None = None
+    initial_depth_capture_pose: VioPose | None = None
+    initial_depth_request_active = False
+    locked_target_world_xyz_m: np.ndarray | None = None
+    fixed_world_target: FixedWorldTarget | None = None
+    object_lock_reference_frame: np.ndarray | None = None
+    current_target_projection: ProjectedTarget | None = None
+    target_projection_available = False
+    consecutive_target_projection_failures = 0
+    close_range_fallback_armed = False
+    close_range_lock_active = False
+    close_range_lock_size_fraction: float | None = None
+    last_initial_depth_error: str | None = None
+    if initial_depth_provider is not None:
+        initial_depth_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="initial-depth",
+        )
     preview_executor: ThreadPoolExecutor | None = None
     preview_future: Future[None] | None = None
     last_preview_error: str | None = None
@@ -2218,13 +3640,99 @@ def main() -> None:
             guidance_speaker = GuidanceSpeaker(debug=args.tts_debug)
         except RuntimeError as error:
             capture.release()
+            if stereo_capture is not None:
+                stereo_capture.release()
             raise SystemExit(str(error)) from error
         print("Spoken guidance enabled using pyttsx3.")
 
+    imu_reader: SerialImuReader | None = None
+    ultrasonic_reader: SerialUltrasonicReader | None = None
+    vio_pose_provider = None
+    live_vio: VisualInertialOdometry | None = None
+    camera_only_vio: DepthAssistedVisualOdometry | None = None
+    last_vio_error: str | None = None
+
     try:
+        if args.vio_source == "live":
+            imu_reader = SerialImuReader(
+                port=args.imu_port,
+                baud=args.imu_baud,
+                packet_handlers=(
+                    (ultrasonic_buffer.accept_packet,)
+                    if ultrasonic_buffer is not None
+                    else ()
+                ),
+            )
+            imu_reader.start()
+            print(
+                f"Live VIO enabled with IMU {imu_reader.port} at "
+                f"{args.imu_baud} baud."
+            )
+            print(
+                "Using the team yawRate,ax,ay,az format when received; "
+                "timestamped six-axis packets are also supported."
+            )
+            print("Keep the camera/IMU rig still for two-second IMU bias calibration.")
+        elif args.vio_source == "replay":
+            vio_pose_provider = ReplayVioPoseProvider.from_csv(
+                args.vio_replay.resolve()
+            )
+            print(f"VIO pose replay enabled: {args.vio_replay.resolve()}")
+        elif args.vio_source == "identity":
+            vio_pose_provider = IdentityVioPoseProvider()
+            print("Identity VIO test poses enabled (camera motion is zero).")
+        elif args.vio_source == "camera":
+            print(
+                "Depth-assisted camera-only odometry enabled. Background "
+                "features will lock after the first metric depth estimate."
+            )
+            print(
+                "Close-range fallback will arm when either box dimension "
+                f"reaches {args.close_range_lock_fraction:.0%} of the frame; "
+                "live tracking keeps priority and recovery remains active."
+            )
+
+        if ultrasonic_buffer is not None:
+            share_imu_stream = (
+                imu_reader is not None
+                and (
+                    args.ultrasonic_port is None
+                    or args.ultrasonic_port == imu_reader.port
+                )
+            )
+            if share_imu_stream:
+                print(
+                    "Ultrasonic input shares the IMU controller stream; "
+                    "expected packets: U,<distance_m>."
+                )
+            else:
+                ultrasonic_reader = SerialUltrasonicReader(
+                    ultrasonic_buffer,
+                    port=args.ultrasonic_port,
+                    baud=args.ultrasonic_baud,
+                )
+                ultrasonic_reader.start()
+                print(
+                    f"Ultrasonic input enabled on {ultrasonic_reader.port} at "
+                    f"{args.ultrasonic_baud} baud; expected packets: "
+                    "U,<distance_m>."
+                )
+
         with vision.HandLandmarker.create_from_options(options) as landmarker:
             while True:
-                ok, camera_frame = capture.read()
+                stereo_camera_frame: np.ndarray | None = None
+                if stereo_capture is not None:
+                    try:
+                        camera_frame, stereo_camera_frame = read_camera_pair(
+                            capture,
+                            stereo_capture,
+                        )
+                        ok = True
+                    except RuntimeError:
+                        ok = False
+                        camera_frame = None
+                else:
+                    ok, camera_frame = capture.read()
                 if not ok or camera_frame is None or camera_frame.size == 0:
                     consecutive_camera_failures += 1
                     if consecutive_camera_failures >= MAX_CAMERA_READ_FAILURES:
@@ -2240,10 +3748,80 @@ def main() -> None:
                 # End-to-end detection timing begins when the Pi receives the
                 # camera frame that will later be submitted for detection.
                 frame_received_at = time.perf_counter()
+                frame_pose_timestamp = time.monotonic()
                 consecutive_camera_failures = 0
                 height, width = camera_frame.shape[:2]
+                current_vio_pose: VioPose | None = None
+                try:
+                    if args.vio_source == "live" and imu_reader is not None:
+                        if live_vio is None:
+                            live_vio = VisualInertialOdometry(
+                                camera_matrix_from_diagonal_fov(
+                                    width,
+                                    height,
+                                    args.diagonal_fov,
+                                ),
+                                imu_reader.buffer,
+                            )
+                        current_vio_pose = live_vio.update_frame(
+                            camera_frame,
+                            frame_pose_timestamp,
+                        )
+                    elif args.vio_source == "camera":
+                        if camera_only_vio is None:
+                            current_vio_pose = VioPose.identity(
+                                frame_pose_timestamp
+                            )
+                        else:
+                            current_vio_pose = camera_only_vio.update_frame(
+                                camera_frame,
+                                frame_pose_timestamp,
+                            )
+                    elif vio_pose_provider is not None:
+                        current_vio_pose = vio_pose_provider.pose_at(
+                            frame_pose_timestamp
+                        )
+                    last_vio_error = None
+                except (cv2.error, RuntimeError, ValueError) as error:
+                    message = str(error)
+                    if message != last_vio_error:
+                        print(f"VIO update unavailable: {message}")
+                    last_vio_error = message
+                if (
+                    initial_depth_provider is not None
+                    and object_future is not None
+                    and object_detection_capture_frame is not None
+                    and 0 < len(object_detection_depth_frames)
+                    < INITIAL_DEPTH_FRAME_COUNT
+                ):
+                    visually_stationary, _pixel_motion = visual_stationary_check(
+                        object_detection_capture_frame,
+                        camera_frame,
+                        maximum_median_motion_pixels=(
+                            INITIAL_DEPTH_MAXIMUM_VISUAL_MOTION_PIXELS
+                        ),
+                    )
+                    vio_stationary = True
+                    if (
+                        object_detection_capture_pose is not None
+                        and current_vio_pose is not None
+                    ):
+                        translation_m, rotation_degrees = pose_motion(
+                            object_detection_capture_pose,
+                            current_vio_pose,
+                        )
+                        vio_stationary = (
+                            translation_m
+                            <= INITIAL_DEPTH_MAXIMUM_VIO_TRANSLATION_METERS
+                            and rotation_degrees
+                            <= INITIAL_DEPTH_MAXIMUM_VIO_ROTATION_DEGREES
+                        )
+                    if visually_stationary and vio_stationary:
+                        object_detection_depth_frames.append(
+                            camera_frame.copy()
+                        )
                 alignment_radius_pixels = max(
-                    1,
+                    args.min_guidance_radius,
                     int(round(args.guidance_radius * min(width, height))),
                 )
 
@@ -2265,19 +3843,105 @@ def main() -> None:
                     args.min_hand_size,
                 )
                 hand_visible = selected_index is not None
+                selected_hand_landmarks = (
+                    result.hand_landmarks[selected_index]
+                    if selected_index is not None
+                    else None
+                )
                 hand_disappeared = previous_hand_visible and not hand_visible
                 previous_hand_visible = hand_visible
-                if hand_disappeared and object_detection is not None:
-                    object_search_enabled = True
+
+                confirmed_hand_exit = False
+                if object_has_been_locked:
+                    if hand_visible:
+                        hand_seen_since_object_lock = True
+                        consecutive_hand_missing_frames = 0
+                    elif (
+                        hand_seen_since_object_lock
+                        and not object_occlusion_active
+                    ):
+                        consecutive_hand_missing_frames += 1
+                        confirmed_hand_exit = (
+                            consecutive_hand_missing_frames
+                            >= HAND_EXIT_CONFIRMATION_FRAMES
+                        )
+                    else:
+                        # If MediaPipe loses the hand while it is covering the
+                        # target, assume the occlusion is continuing. A target
+                        # is released only after the hand has first been seen
+                        # clear of the box and subsequently leaves the frame.
+                        consecutive_hand_missing_frames = 0
+                else:
+                    consecutive_hand_missing_frames = 0
+
+                if confirmed_hand_exit and not args.no_redetect:
+                    # A confirmed hand exit releases the immutable target. A
+                    # sustained camera-pose failure can also release it below.
+                    # The next Qwen result creates a new reference frame,
+                    # depth estimate, and pose lock.
+                    print(
+                        "Hand absence confirmed for "
+                        f"{HAND_EXIT_CONFIRMATION_FRAMES} frames; releasing "
+                        "the locked target and scheduling a fresh Qwen "
+                        "detection."
+                    )
+                    object_detection = None
                     object_visible = False
-                    print("Hand disappeared; object detection re-armed.")
+                    object_search_enabled = True
+                    object_tracker = None
+                    object_tracker_lost = False
+                    anchor_motion = AnchorMotionCompensator()
+                    anchor_only_after_occlusion = False
+                    object_occlusion_active = False
+                    consecutive_occlusion_clear_frames = 0
+                    consecutive_anchor_failures = 0
+                    object_has_been_locked = False
+                    object_lock_capture_pose = None
+                    object_lock_initial_box = None
+                    object_lock_camera_matrix = None
+                    object_lock_confidence = None
+                    object_lock_reference_frame = None
+                    object_detection_depth_frames = []
+                    initial_depth_estimate = None
+                    initial_depth_capture_pose = None
+                    initial_depth_request_active = False
+                    locked_target_world_xyz_m = None
+                    fixed_world_target = None
+                    camera_only_vio = None
+                    current_target_projection = None
+                    target_projection_available = False
+                    consecutive_target_projection_failures = 0
+                    close_range_fallback_armed = False
+                    close_range_lock_active = False
+                    close_range_lock_size_fraction = None
+                    last_initial_depth_error = None
+                    if initial_depth_future is not None:
+                        initial_depth_future.cancel()
+                        initial_depth_future = None
+                    target_radius_reference_size = None
+                    hand_seen_since_object_lock = False
+                    consecutive_hand_missing_frames = 0
+                    consecutive_object_misses = 0
+                    rescan_next_frame = True
+                    last_detection_reason = None
+                    object_position_smoother.reset()
+                    stereo_box_measurement = None
+                    stereo_box_resizer.reset()
+                    monocular_depth_measurement = None
+                    monocular_box_resizer.reset()
+                    if monocular_depth_future is not None:
+                        monocular_depth_future.cancel()
+                        monocular_depth_future = None
 
                 # Qwen takes roughly two seconds, so inference runs in a worker
                 # while camera and hand tracking remain responsive. Once the
-                # object is locked, detection pauses until a visible hand
-                # subsequently leaves the camera frame.
+                # object is locked, Qwen stays disabled until the hand leaves
+                # the camera frame or pose tracking remains unavailable long
+                # enough to release the stale target.
                 object_detection_ran = False
                 object_not_detected_confirmed_now = False
+                object_tracking_paused_for_hand = False
+                object_tracker_lost_now = False
                 if object_future is not None and object_future.done():
                     object_detection_ran = True
                     completed_request_started_at = object_detection_started_at
@@ -2291,11 +3955,165 @@ def main() -> None:
                         )
                         object_visible = current_object_detection is not None
                         if current_object_detection is not None:
+                            object_lock_capture_pose = object_detection_capture_pose
+                            object_lock_initial_box = current_object_detection.box
+                            object_lock_confidence = (
+                                current_object_detection.confidence
+                            )
+                            lock_frame = (
+                                object_detection_capture_frame
+                                if object_detection_capture_frame is not None
+                                else camera_frame
+                            )
+                            lock_height, lock_width = lock_frame.shape[:2]
+                            object_lock_reference_frame = lock_frame.copy()
+                            object_lock_camera_matrix = (
+                                camera_matrix_from_diagonal_fov(
+                                    lock_width,
+                                    lock_height,
+                                    args.diagonal_fov,
+                                )
+                            )
+                            if (
+                                object_lock_capture_pose is not None
+                                and current_vio_pose is not None
+                            ):
+                                vio_translation_m, vio_rotation_degrees = pose_motion(
+                                    object_lock_capture_pose,
+                                    current_vio_pose,
+                                )
+                                print(
+                                    "VIO motion while object inference ran: "
+                                    f"{vio_translation_m:.3f} m, "
+                                    f"{vio_rotation_degrees:.1f} degrees."
+                                )
+                            if (
+                                initial_depth_provider is not None
+                                and initial_depth_executor is not None
+                                and object_detection_capture_frame is not None
+                            ):
+                                capture_height, capture_width = (
+                                    object_detection_capture_frame.shape[:2]
+                                )
+                                initial_depth_capture_pose = (
+                                    object_lock_capture_pose
+                                )
+                                initial_depth_request_active = True
+                                depth_frames = tuple(
+                                    object_detection_depth_frames[
+                                        :INITIAL_DEPTH_FRAME_COUNT
+                                    ]
+                                )
+                                minimum_depth_consensus_frames = min(
+                                    2,
+                                    len(depth_frames),
+                                )
+                                initial_depth_future = (
+                                    initial_depth_executor.submit(
+                                        initial_depth_provider.estimate_many,
+                                        depth_frames,
+                                        current_object_detection.box,
+                                        camera_matrix_from_diagonal_fov(
+                                            capture_width,
+                                            capture_height,
+                                            args.diagonal_fov,
+                                        ),
+                                        (),
+                                        minimum_depth_consensus_frames,
+                                    )
+                                )
+                                print(
+                                    "Estimating one-shot metric depth from "
+                                    f"{len(depth_frames)} stationary frame(s) "
+                                    "around the original Qwen capture; "
+                                    "required consensus="
+                                    f"{minimum_depth_consensus_frames}."
+                                )
                             consecutive_object_misses = 0
                             object_detection = current_object_detection
+                            target_radius_reference_size = (
+                                current_object_detection.box[2],
+                                current_object_detection.box[3],
+                            )
+                            stereo_box_measurement = None
+                            stereo_box_resizer.reset()
+                            monocular_depth_measurement = None
+                            monocular_box_resizer.reset()
                             object_has_been_locked = True
+                            consecutive_target_projection_failures = 0
+                            close_range_fallback_armed = False
+                            close_range_lock_active = False
+                            close_range_lock_size_fraction = None
+                            hand_seen_since_object_lock = hand_visible
+                            consecutive_hand_missing_frames = 0
                             object_search_enabled = False
                             rescan_next_frame = False
+                            anchor_motion = AnchorMotionCompensator()
+                            anchor_only_after_occlusion = False
+                            object_occlusion_active = False
+                            consecutive_occlusion_clear_frames = 0
+                            consecutive_anchor_failures = 0
+                            if (
+                                args.initial_depth != "off"
+                                or args.stereo_freeze_box
+                                or args.monocular_depth
+                            ):
+                                object_tracker = None
+                                object_tracker_lost = False
+                                print(
+                                    "First Qwen box frozen while metric depth "
+                                    "and 3D target projection initialize."
+                                )
+                            else:
+                                try:
+                                    object_tracker = OpenCvObjectTracker(
+                                        args.object_tracker
+                                    )
+                                    object_tracker.initialize(
+                                        camera_frame,
+                                        current_object_detection.box,
+                                    )
+                                    object_tracker_lost = False
+                                    print(
+                                        "OpenCV object tracker initialized: "
+                                        f"{object_tracker.algorithm.upper()}."
+                                    )
+                                except (
+                                    cv2.error,
+                                    RuntimeError,
+                                    ValueError,
+                                ) as error:
+                                    object_tracker = None
+                                    object_tracker_lost = True
+                                    object_tracker_lost_now = True
+                                    object_visible = False
+                                    print(
+                                        f"Object tracker could not start: {error}"
+                                    )
+                                if object_tracker is not None:
+                                    try:
+                                        anchor_count = anchor_motion.checkpoint(
+                                            camera_frame,
+                                            current_object_detection.box,
+                                            selected_hand_landmarks,
+                                        )
+                                        if anchor_count >= ANCHOR_MIN_POINTS:
+                                            print(
+                                                "Anchor motion compensation "
+                                                f"ready: {anchor_count} nearby "
+                                                "features."
+                                            )
+                                        else:
+                                            print(
+                                                "Anchor motion compensation has "
+                                                "too few nearby shelf features; "
+                                                "CSRT tracking remains active."
+                                            )
+                                    except cv2.error as error:
+                                        print(
+                                            "Anchor motion compensation could "
+                                            f"not initialize: {error}"
+                                        )
                             if guidance_speaker is not None:
                                 # Dispatch the success event as soon as Qwen
                                 # and its verifier return. Do not wait for box
@@ -2415,6 +4233,9 @@ def main() -> None:
                             )
                     finally:
                         object_detection_started_at = None
+                        object_detection_capture_frame = None
+                        object_detection_depth_frames = []
+                        object_detection_capture_pose = None
                         last_server_latency_seconds = getattr(
                             object_detector,
                             "last_server_latency_seconds",
@@ -2427,6 +4248,571 @@ def main() -> None:
                         )
                     object_future = None
 
+                if initial_depth_future is not None and initial_depth_future.done():
+                    try:
+                        completed_initial_depth = initial_depth_future.result()
+                        if (
+                            initial_depth_request_active
+                            and object_has_been_locked
+                            and completed_initial_depth is not None
+                        ):
+                            initial_depth_estimate = completed_initial_depth
+                            last_initial_depth_error = None
+                            if initial_depth_capture_pose is not None:
+                                if args.vio_source == "camera":
+                                    if object_lock_reference_frame is None:
+                                        raise RuntimeError(
+                                            "Camera-only odometry lost its "
+                                            "reference detector frame"
+                                        )
+                                    if completed_initial_depth.depth_map_m is None:
+                                        raise RuntimeError(
+                                            "Camera-only odometry requires a "
+                                            "metric monocular depth map"
+                                        )
+                                    camera_only_vio = (
+                                        DepthAssistedVisualOdometry(
+                                            object_lock_camera_matrix
+                                        )
+                                    )
+                                    camera_only_vio.initialize(
+                                        object_lock_reference_frame,
+                                        completed_initial_depth.depth_map_m,
+                                        initial_depth_capture_pose.timestamp,
+                                        excluded_box=object_lock_initial_box,
+                                    )
+                                    print(
+                                        "Camera-only odometry reference locked: "
+                                        f"{camera_only_vio.reference_point_count} "
+                                        "depth-backed background features across "
+                                        f"{camera_only_vio.last_occupied_grid_cells}/"
+                                        f"{camera_only_vio.grid_cell_count} grid "
+                                        "regions."
+                                    )
+                                world_point = np.asarray(
+                                    target_world_xyz(
+                                        completed_initial_depth,
+                                        initial_depth_capture_pose.world_from_camera,
+                                    ),
+                                    dtype=np.float64,
+                                )
+                                locked_target_world_xyz_m = world_point
+                                if (
+                                    object_lock_initial_box is not None
+                                    and object_lock_camera_matrix is not None
+                                ):
+                                    fixed_world_target = (
+                                        FixedWorldTarget.from_detection(
+                                            object_lock_initial_box,
+                                            completed_initial_depth.depth_m,
+                                            object_lock_camera_matrix,
+                                            initial_depth_capture_pose,
+                                        )
+                                    )
+                                    # VIO projection now owns this target. The
+                                    # fixed 3D rectangle survives hand
+                                    # occlusion, so image trackers must not
+                                    # move it to a different product.
+                                    object_tracker = None
+                                    object_tracker_lost = False
+                                    anchor_motion = AnchorMotionCompensator()
+                                    anchor_only_after_occlusion = False
+                                    consecutive_anchor_failures = 0
+                                    target_projection_available = False
+                                    print(
+                                        "Fixed 3D target initialized; current "
+                                        "VIO poses now control box position and "
+                                        "size."
+                                    )
+                                print(
+                                    "Initial target locked in VIO "
+                                    "world coordinates: "
+                                    f"({world_point[0]:+.2f}, "
+                                    f"{world_point[1]:+.2f}, "
+                                    f"{world_point[2]:+.2f}) m."
+                                )
+                            else:
+                                locked_target_world_xyz_m = None
+                                fixed_world_target = None
+                                print(
+                                    "Initial target has camera depth, "
+                                    "but no VIO capture pose was available."
+                                )
+                            shelf_label = (
+                                f"{completed_initial_depth.shelf_depth_m:.2f} m"
+                                if completed_initial_depth.shelf_depth_m
+                                is not None
+                                else "unavailable"
+                            )
+                            ultrasonic_label = (
+                                f"{completed_initial_depth.ultrasonic_depth_m:.2f} m"
+                                if completed_initial_depth.ultrasonic_depth_m
+                                is not None
+                                else "unavailable"
+                            )
+                            print(
+                                "Initial target depth: "
+                                f"{completed_initial_depth.depth_m:.2f} m; "
+                                f"frames={completed_initial_depth.frame_count}; "
+                                f"samples={completed_initial_depth.sample_count}; "
+                                "MAD="
+                                f"{completed_initial_depth.median_absolute_deviation_m:.3f} m; "
+                                f"shelf={shelf_label}; "
+                                f"ultrasonic={ultrasonic_label}; "
+                                f"source={completed_initial_depth.source}; "
+                                "inference="
+                                f"{completed_initial_depth.inference_seconds:.2f}s."
+                            )
+                        elif initial_depth_request_active and object_has_been_locked:
+                            initial_depth_estimate = None
+                            locked_target_world_xyz_m = None
+                            fixed_world_target = None
+                            message = (
+                                "No reliable initial depth was available from "
+                                "the selected provider."
+                            )
+                            if message != last_initial_depth_error:
+                                print(f"Initial monocular depth unavailable: {message}")
+                            last_initial_depth_error = message
+                    except Exception as error:
+                        if initial_depth_request_active and object_has_been_locked:
+                            initial_depth_estimate = None
+                            locked_target_world_xyz_m = None
+                            fixed_world_target = None
+                            message = str(error)
+                            if message != last_initial_depth_error:
+                                print(f"Initial monocular depth failed: {message}")
+                            last_initial_depth_error = message
+                    finally:
+                        initial_depth_request_active = False
+                        initial_depth_future = None
+
+                if (
+                    object_tracker is not None
+                    and object_detection is not None
+                    and not object_tracker_lost
+                ):
+                    hand_overlaps_target_now = (
+                        selected_hand_landmarks is not None
+                        and hand_overlaps_object(
+                            selected_hand_landmarks,
+                            object_detection.box,
+                            width,
+                            height,
+                        )
+                    )
+                    if (
+                        hand_overlaps_target_now
+                        and not anchor_only_after_occlusion
+                    ):
+                        anchor_only_after_occlusion = True
+                        object_occlusion_active = True
+                        consecutive_occlusion_clear_frames = 0
+                        print(
+                            "First target occlusion detected; CSRT is retired "
+                            "for this target and anchor-only tracking is now "
+                            "active until the hand leaves the camera frame."
+                        )
+                    elif anchor_only_after_occlusion and hand_overlaps_target_now:
+                        object_occlusion_active = True
+                        consecutive_occlusion_clear_frames = 0
+                    elif anchor_only_after_occlusion and object_occlusion_active:
+                        if selected_hand_landmarks is None:
+                            # Missing landmarks do not prove the hand cleared
+                            # the target; this commonly happens at close range.
+                            consecutive_occlusion_clear_frames = 0
+                        else:
+                            consecutive_occlusion_clear_frames += 1
+                            if (
+                                consecutive_occlusion_clear_frames
+                                >= OBJECT_OCCLUSION_CLEAR_FRAMES
+                            ):
+                                object_occlusion_active = False
+                                consecutive_occlusion_clear_frames = 0
+                    else:
+                        object_occlusion_active = False
+                        consecutive_occlusion_clear_frames = 0
+                    object_tracking_paused_for_hand = object_occlusion_active
+                    anchor_transform = anchor_motion.update(camera_frame)
+                    anchor_projected_box = None
+                    if (
+                        anchor_transform is not None
+                        and anchor_motion.reference_box is not None
+                    ):
+                        anchor_projected_box = anchor_motion.project_box(
+                            anchor_motion.reference_box,
+                            anchor_transform,
+                            width,
+                            height,
+                        )
+
+                    if anchor_only_after_occlusion:
+                        # After the first occlusion, nearby stationary features
+                        # are the only source of target motion and scale. CSRT
+                        # is never resumed for this locked target, so it cannot
+                        # drift to another identical product after the hand
+                        # clears.
+                        if anchor_projected_box is not None:
+                            object_detection = ObjectDetection(
+                                box=anchor_projected_box,
+                                confidence=object_detection.confidence,
+                            )
+                            consecutive_anchor_failures = 0
+                            object_visible = not object_occlusion_active
+                        else:
+                            consecutive_anchor_failures += 1
+                            object_visible = False
+                        if (
+                            consecutive_anchor_failures
+                            >= ANCHOR_MISSING_CONFIRMATION_FRAMES
+                        ):
+                            object_tracker_lost = True
+                            object_tracker_lost_now = True
+                            print(
+                                "Anchor-only tracking lost; preserving the "
+                                "locked target box and pausing guidance until "
+                                "the hand leaves the camera frame."
+                            )
+                    else:
+                        tracked_box = object_tracker.update(camera_frame)
+                        if tracked_box is None:
+                            object_tracker_lost = True
+                            object_tracker_lost_now = True
+                            object_visible = False
+                            print(
+                                "OpenCV object tracking lost; preserving the "
+                                "first target box and pausing guidance."
+                            )
+                        else:
+                            object_detection = ObjectDetection(
+                                box=tracked_box,
+                                confidence=object_detection.confidence,
+                            )
+                            object_visible = True
+                            consecutive_anchor_failures = 0
+
+                    if object_visible and not object_tracker_lost:
+                        try:
+                            anchor_motion.checkpoint(
+                                camera_frame,
+                                object_detection.box,
+                                selected_hand_landmarks,
+                            )
+                        except cv2.error as error:
+                            print(
+                                "Could not refresh nearby anchor features: "
+                                f"{error}"
+                            )
+
+                if (
+                    stereo_estimator is not None
+                    and stereo_camera_frame is not None
+                    and object_detection is not None
+                    and not object_tracker_lost
+                    and frame_number % args.stereo_every == 0
+                ):
+                    try:
+                        stereo_box_measurement = stereo_estimator.measure(
+                            camera_frame,
+                            stereo_camera_frame,
+                            object_detection.box,
+                        )
+                        if stereo_box_measurement is not None:
+                            stereo_box_resizer.update_depth(
+                                object_detection.box,
+                                stereo_box_measurement.scale_depth,
+                            )
+                        last_stereo_error = None
+                    except cv2.error as error:
+                        stereo_box_measurement = None
+                        message = str(error)
+                        if message != last_stereo_error:
+                            print(f"Stereo box depth unavailable: {message}")
+                        last_stereo_error = message
+                elif object_detection is None or object_tracker_lost:
+                    stereo_box_measurement = None
+
+                if (
+                    stereo_estimator is not None
+                    and object_detection is not None
+                    and not object_tracker_lost
+                ):
+                    resized_box = stereo_box_resizer.apply(
+                        object_detection.box,
+                        width,
+                        height,
+                    )
+                    object_detection = ObjectDetection(
+                        box=resized_box,
+                        confidence=object_detection.confidence,
+                    )
+
+                if (
+                    monocular_depth_future is not None
+                    and monocular_depth_future.done()
+                ):
+                    try:
+                        completed_monocular_measurement = (
+                            monocular_depth_future.result()
+                        )
+                        last_monocular_depth_error = None
+                        if (
+                            completed_monocular_measurement is not None
+                            and object_detection is not None
+                            and not object_tracker_lost
+                        ):
+                            monocular_depth_measurement = (
+                                completed_monocular_measurement
+                            )
+                            if completed_monocular_measurement.metric:
+                                monocular_box_resizer.update_depth(
+                                    object_detection.box,
+                                    completed_monocular_measurement.signal,
+                                )
+                            else:
+                                monocular_box_resizer.update_inverse_depth(
+                                    object_detection.box,
+                                    completed_monocular_measurement.signal,
+                                )
+                            print(
+                                "Monocular depth: "
+                                f"signal={completed_monocular_measurement.signal:.3f}, "
+                                f"scale={monocular_box_resizer.scale:.3f}x, "
+                                "inference="
+                                f"{completed_monocular_measurement.inference_seconds:.2f}s"
+                            )
+                    except Exception as error:
+                        monocular_depth_measurement = None
+                        message = str(error)
+                        if message != last_monocular_depth_error:
+                            print(f"Monocular depth unavailable: {message}")
+                        last_monocular_depth_error = message
+                    monocular_depth_future = None
+
+                if (
+                    monocular_depth_estimator is not None
+                    and monocular_depth_executor is not None
+                    and monocular_depth_future is None
+                    and object_detection is not None
+                    and not object_tracker_lost
+                    and frame_number % args.monocular_depth_every == 0
+                ):
+                    hand_points = (
+                        tuple(
+                            (float(landmark.x), float(landmark.y))
+                            for landmark in selected_hand_landmarks
+                        )
+                        if selected_hand_landmarks is not None
+                        else ()
+                    )
+                    monocular_depth_future = monocular_depth_executor.submit(
+                        monocular_depth_estimator.measure,
+                        camera_frame.copy(),
+                        object_detection.box,
+                        hand_points,
+                    )
+
+                if (
+                    monocular_depth_estimator is not None
+                    and object_detection is not None
+                    and not object_tracker_lost
+                ):
+                    resized_box = monocular_box_resizer.apply(
+                        object_detection.box,
+                        width,
+                        height,
+                    )
+                    object_detection = ObjectDetection(
+                        box=resized_box,
+                        confidence=object_detection.confidence,
+                    )
+
+                # Once initial depth has lifted the original Qwen box into the
+                # pose world, reproject that same immutable 3D rectangle every
+                # frame. This is authoritative over legacy image trackers and
+                # remains usable while the product itself is hidden by the hand.
+                if fixed_world_target is not None:
+                    projected_target = None
+                    if current_vio_pose is not None:
+                        try:
+                            projected_target = fixed_world_target.project(
+                                current_vio_pose,
+                                object_lock_camera_matrix,
+                                width,
+                                height,
+                            )
+                        except (np.linalg.LinAlgError, ValueError) as error:
+                            if target_projection_available:
+                                print(f"VIO target projection paused: {error}")
+                    if projected_target is not None:
+                        projection_recovered = not target_projection_available
+                        close_range_fallback_recovered = close_range_lock_active
+                        close_range_lock_active = False
+                        current_target_projection = projected_target
+                        target_projection_available = True
+                        consecutive_target_projection_failures = 0
+                        object_detection = ObjectDetection(
+                            box=projected_target.box,
+                            confidence=object_lock_confidence,
+                        )
+                        object_tracker_lost = False
+                        projected_size_fraction = box_frame_size_fraction(
+                            projected_target.box,
+                            width,
+                            height,
+                        )
+                        if close_range_fallback_armed:
+                            # Keep the fallback snapshot current while live VIO
+                            # remains authoritative. If VIO later fails, the
+                            # latest good projected box is what will be held.
+                            close_range_lock_size_fraction = (
+                                projected_size_fraction
+                            )
+                        elif (
+                            projected_size_fraction
+                            >= args.close_range_lock_fraction
+                        ):
+                            close_range_fallback_armed = True
+                            close_range_lock_size_fraction = (
+                                projected_size_fraction
+                            )
+                            print(
+                                "Close-range fallback armed at "
+                                f"{projected_size_fraction:.0%} of a frame "
+                                "dimension; live VIO tracking remains active "
+                                "and has priority."
+                            )
+                        projected_hand_overlap = (
+                            selected_hand_landmarks is not None
+                            and hand_overlaps_object(
+                                selected_hand_landmarks,
+                                projected_target.box,
+                                width,
+                                height,
+                            )
+                        )
+                        if projected_hand_overlap:
+                            object_occlusion_active = True
+                        elif selected_hand_landmarks is not None:
+                            object_occlusion_active = False
+                        object_tracking_paused_for_hand = (
+                            object_occlusion_active
+                        )
+                        object_visible = not object_occlusion_active
+                        if close_range_fallback_recovered:
+                            print(
+                                "VIO tracking recovered; live target projection "
+                                "resumed from the close-range fallback."
+                            )
+                        elif projection_recovered:
+                            print(
+                                "VIO target projection active: "
+                                f"depth={projected_target.depth_m:.2f} m, "
+                                f"scale={projected_target.area_scale:.2f}x."
+                            )
+                    else:
+                        consecutive_target_projection_failures += 1
+                        if (
+                            close_range_fallback_armed
+                            and object_detection is not None
+                        ):
+                            if not close_range_lock_active:
+                                print(
+                                    "Close-range tracking fallback engaged; "
+                                    "holding the last good box and target radius "
+                                    "while VIO continues attempting recovery."
+                                )
+                            close_range_lock_active = True
+                            target_projection_available = False
+                            object_tracker_lost = False
+                            fallback_hand_overlap = (
+                                selected_hand_landmarks is not None
+                                and hand_overlaps_object(
+                                    selected_hand_landmarks,
+                                    object_detection.box,
+                                    width,
+                                    height,
+                                )
+                            )
+                            if fallback_hand_overlap:
+                                object_occlusion_active = True
+                            elif selected_hand_landmarks is not None:
+                                object_occlusion_active = False
+                            object_tracking_paused_for_hand = (
+                                object_occlusion_active
+                            )
+                            object_visible = not object_occlusion_active
+                        else:
+                            if target_projection_available:
+                                print(
+                                    "VIO target projection left the camera "
+                                    "view; guidance paused while the fixed "
+                                    "target is preserved."
+                                )
+                            current_target_projection = None
+                            target_projection_available = False
+                            object_tracker_lost = True
+                            object_visible = False
+                            if (
+                                consecutive_target_projection_failures
+                                >= TRACKING_LOSS_REDETECT_FRAMES
+                                and not args.no_redetect
+                            ):
+                                print(
+                                    "Camera tracking unavailable for "
+                                    f"{TRACKING_LOSS_REDETECT_FRAMES} consecutive "
+                                    "frames; releasing the stale target and "
+                                    "scheduling a fresh Qwen detection."
+                                )
+                                object_detection = None
+                                object_visible = False
+                                object_search_enabled = True
+                                object_tracker = None
+                                object_tracker_lost = False
+                                object_tracker_lost_now = True
+                                anchor_motion = AnchorMotionCompensator()
+                                anchor_only_after_occlusion = False
+                                object_occlusion_active = False
+                                consecutive_occlusion_clear_frames = 0
+                                consecutive_anchor_failures = 0
+                                object_has_been_locked = False
+                                object_lock_capture_pose = None
+                                object_lock_initial_box = None
+                                object_lock_camera_matrix = None
+                                object_lock_confidence = None
+                                object_lock_reference_frame = None
+                                object_detection_depth_frames = []
+                                initial_depth_estimate = None
+                                initial_depth_capture_pose = None
+                                initial_depth_request_active = False
+                                locked_target_world_xyz_m = None
+                                fixed_world_target = None
+                                camera_only_vio = None
+                                current_target_projection = None
+                                target_projection_available = False
+                                close_range_fallback_armed = False
+                                close_range_lock_active = False
+                                close_range_lock_size_fraction = None
+                                last_initial_depth_error = None
+                                if initial_depth_future is not None:
+                                    initial_depth_future.cancel()
+                                    initial_depth_future = None
+                                target_radius_reference_size = None
+                                hand_seen_since_object_lock = False
+                                consecutive_hand_missing_frames = 0
+                                consecutive_object_misses = 0
+                                consecutive_target_projection_failures = 0
+                                rescan_next_frame = True
+                                last_detection_reason = "tracking_lost"
+                                object_position_smoother.reset()
+                                stereo_box_measurement = None
+                                stereo_box_resizer.reset()
+                                monocular_depth_measurement = None
+                                monocular_box_resizer.reset()
+                                if monocular_depth_future is not None:
+                                    monocular_depth_future.cancel()
+                                    monocular_depth_future = None
+
                 object_announcement_active = (
                     guidance_speaker is not None
                     and guidance_speaker.object_detection_announcement_active()
@@ -2434,6 +4820,7 @@ def main() -> None:
                 if (
                     object_future is None
                     and object_search_enabled
+                    and not object_has_been_locked
                     and not object_announcement_active
                     and (
                         rescan_next_frame
@@ -2442,10 +4829,19 @@ def main() -> None:
                     )
                 ):
                     object_detection_started_at = frame_received_at
+                    object_detection_capture_pose = (
+                        VioPose.identity(frame_pose_timestamp)
+                        if args.vio_source == "camera"
+                        else current_vio_pose
+                    )
+                    object_detection_capture_frame = camera_frame.copy()
+                    object_detection_depth_frames = [
+                        object_detection_capture_frame
+                    ]
                     slow_warning_announced_for_request = False
                     object_future = object_executor.submit(
                         object_detector.detect,
-                        camera_frame.copy(),
+                        object_detection_capture_frame,
                     )
                     rescan_next_frame = False
                 frame_number += 1
@@ -2460,12 +4856,12 @@ def main() -> None:
                 # makes it impossible for boxes or landmarks to enter the
                 # status panel even though their coordinates start at y=0.
                 display_frame = np.full(
-                    (height + STATUS_PANEL_HEIGHT, width, 3),
+                    (height + status_panel_height, width, 3),
                     (25, 25, 25),
                     dtype=np.uint8,
                 )
                 camera_display_region = display_frame[
-                    STATUS_PANEL_HEIGHT : STATUS_PANEL_HEIGHT + height,
+                    status_panel_height : status_panel_height + height,
                     :width,
                 ]
                 camera_display_region[:] = camera_display_frame
@@ -2557,10 +4953,44 @@ def main() -> None:
                     hand_missing_with_object_long_enough,
                 ) = update_hand_missing_timer(
                     hand_visible=hand_visible,
-                    object_detected=object_detection is not None,
+                    object_detected=(
+                        object_detection is not None
+                        and not object_tracker_lost
+                    ),
                     missing_started_at=hand_missing_with_object_started_at,
                     now=hand_inference_started_at,
                 )
+
+                # The target circle represents an acceptable offset relative
+                # to the product. Grow or shrink it with the locked product
+                # box so depth-based box resizing also changes the guidance
+                # tolerance. The geometric area ratio is resistant to small
+                # aspect-ratio fluctuations while matching uniform box scale.
+                if (
+                    object_detection is not None
+                    and target_radius_reference_size is not None
+                ):
+                    reference_width, reference_height = (
+                        target_radius_reference_size
+                    )
+                    current_width = object_detection.box[2]
+                    current_height = object_detection.box[3]
+                    reference_area = reference_width * reference_height
+                    current_area = current_width * current_height
+                    if reference_area > 0 and current_area > 0:
+                        radius_scale = math.sqrt(current_area / reference_area)
+                        radius_scale = float(np.clip(radius_scale, 0.45, 2.50))
+                        scaled_radius = int(
+                            round(
+                                args.guidance_radius
+                                * min(width, height)
+                                * radius_scale
+                            )
+                        )
+                        alignment_radius_pixels = min(
+                            max(args.min_guidance_radius, scaled_radius),
+                            max(1, min(width, height) // 2),
+                        )
                 object_xyz: np.ndarray | None = None
                 object_display_center: tuple[int, int] | None = None
                 object_camera_center: tuple[int, int] | None = None
@@ -2571,21 +5001,117 @@ def main() -> None:
                         if object_detection.confidence is None
                         else f" ({object_detection.confidence:.0%})"
                     )
-                    object_camera_center = _display_object_center(
-                        object_detection,
-                        width,
-                        False,
-                    )
+                    if not object_tracker_lost:
+                        object_camera_center = _display_object_center(
+                            object_detection,
+                            width,
+                            False,
+                        )
                     object_display_center = _display_object_center(
                         object_detection,
                         width,
                         mirrored_display,
                     )
-                    if target_width_meters is None:
+                    if monocular_depth_measurement is not None:
+                        signal_label = (
+                            f"{monocular_depth_measurement.signal:.2f} m"
+                            if monocular_depth_measurement.metric
+                            else f"{monocular_depth_measurement.signal:.3f} relative"
+                        )
+                        object_status = (
+                            "MONOCULAR SHELF DEPTH: "
+                            f"{signal_label}; "
+                            f"scale={monocular_box_resizer.scale:.2f}x; "
+                            f"box={object_detection.box[2]}x"
+                            f"{object_detection.box[3]}; "
+                            f"inference={monocular_depth_measurement.inference_seconds:.2f}s"
+                            f"{confidence_suffix}"
+                        )
+                    elif args.monocular_depth:
+                        object_position_smoother.reset()
+                        object_status = (
+                            "MONOCULAR DEPTH: measuring shelf; holding "
+                            f"scale={monocular_box_resizer.scale:.2f}x"
+                        )
+                    elif stereo_box_measurement is not None:
+                        object_xyz = object_position_smoother.update(
+                            stereo_box_measurement.xyz
+                        )
+                        object_status = (
+                            "STEREO OBJECT XYZ: "
+                            f"{object_xyz[0]:+.2f}, "
+                            f"{object_xyz[1]:+.2f}, "
+                            f"{object_xyz[2]:+.2f} m; "
+                            f"{stereo_box_measurement.valid_fraction:.0%} "
+                            "box depth valid; "
+                            f"scale={stereo_box_resizer.scale:.2f}x; "
+                            f"box={object_detection.box[2]}x"
+                            f"{object_detection.box[3]}"
+                            f"{confidence_suffix}"
+                        )
+                    elif args.stereo_depth:
+                        object_position_smoother.reset()
+                        object_status = (
+                            "STEREO OBJECT DEPTH: unavailable; holding "
+                            f"scale={stereo_box_resizer.scale:.2f}x"
+                        )
+                    elif initial_depth_estimate is not None:
+                        if args.vio_source == "camera":
+                            if current_target_projection is None:
+                                object_status = (
+                                    "OBJECT LOCKED: camera tracking unavailable"
+                                )
+                            else:
+                                track_mode = (
+                                    camera_only_vio.last_track_mode
+                                    if camera_only_vio is not None
+                                    else "starting"
+                                )
+                                inlier_count = (
+                                    camera_only_vio.last_inliers
+                                    if camera_only_vio is not None
+                                    else 0
+                                )
+                                object_status = (
+                                    "OBJECT TRACKED: "
+                                    f"depth {current_target_projection.depth_m:.2f} m; "
+                                    f"VO {track_mode}; {inlier_count} inliers"
+                                )
+                        else:
+                            projection_suffix = (
+                                "; VIO box="
+                                f"{object_detection.box[2]}x{object_detection.box[3]}"
+                                f"; z={current_target_projection.depth_m:.2f} m"
+                                f"; scale={current_target_projection.area_scale:.2f}x"
+                                if current_target_projection is not None
+                                else "; VIO projection unavailable"
+                            )
+                            object_status = (
+                                f"INITIAL {args.initial_depth.upper()} DEPTH: "
+                                f"{initial_depth_estimate.depth_m:.2f} m; "
+                                f"frames={initial_depth_estimate.frame_count}; "
+                                "MAD="
+                                f"{initial_depth_estimate.median_absolute_deviation_m:.3f} m; "
+                                f"samples={initial_depth_estimate.sample_count}"
+                                f"{projection_suffix}{confidence_suffix}"
+                            )
+                    elif args.initial_depth != "off":
+                        object_status = (
+                            f"INITIAL {args.initial_depth.upper()} DEPTH: "
+                            "measuring original target"
+                        )
+                    elif target_width_meters is None:
                         object_position_smoother.reset()
                         if object_visible:
+                            tracking_method = (
+                                "ANCHORS"
+                                if anchor_only_after_occlusion
+                                else object_tracker.algorithm.upper()
+                            )
                             object_status = (
-                                f"OBJECT DETECTED{confidence_suffix}; "
+                                "OBJECT TRACKING "
+                                f"({tracking_method})"
+                                f"{confidence_suffix}; "
                                 "XYZ unavailable without width"
                             )
                         else:
@@ -2606,7 +5132,8 @@ def main() -> None:
                             )
                             if object_visible:
                                 object_status = (
-                                    f"OBJECT XYZ: {object_xyz[0]:+.2f}, "
+                                    "TRACKED OBJECT XYZ: "
+                                    f"{object_xyz[0]:+.2f}, "
                                     f"{object_xyz[1]:+.2f}, "
                                     f"{object_xyz[2]:+.2f} m"
                                     f"{confidence_suffix}"
@@ -2627,13 +5154,60 @@ def main() -> None:
                         object_status = (
                             "OBJECT: STILL SEARCHING; keeping last known box"
                         )
+                    if object_tracking_paused_for_hand:
+                        if args.stereo_depth:
+                            tracked_width = object_detection.box[2]
+                            tracked_height = object_detection.box[3]
+                            object_status = (
+                                "OCCLUDED: stereo scale="
+                                f"{stereo_box_resizer.scale:.2f}x, "
+                                f"box={tracked_width}x{tracked_height}"
+                            )
+                        elif anchor_motion.last_inlier_count >= ANCHOR_MIN_POINTS:
+                            tracked_width = object_detection.box[2]
+                            tracked_height = object_detection.box[3]
+                            scale_text = (
+                                "unknown"
+                                if anchor_motion.last_scale is None
+                                else f"{anchor_motion.last_scale:.2f}x"
+                            )
+                            object_status = (
+                                "OCCLUDED: anchors="
+                                f"{anchor_motion.last_inlier_count}, "
+                                f"scale={scale_text}, "
+                                f"box={tracked_width}x{tracked_height}"
+                            )
+                        else:
+                            object_status = (
+                                "OBJECT OCCLUDED: holding the same tracked target"
+                            )
+                    elif close_range_lock_active:
+                        locked_fraction = (
+                            close_range_lock_size_fraction
+                            if close_range_lock_size_fraction is not None
+                            else box_frame_size_fraction(
+                                object_detection.box,
+                                width,
+                                height,
+                            )
+                        )
+                        object_status = (
+                            "CLOSE-RANGE FALLBACK: holding last box at "
+                            f"{locked_fraction:.0%} of frame"
+                        )
+                    if object_tracker_lost:
+                        object_position_smoother.reset()
+                        object_xyz = None
+                        object_status = (
+                            "TARGET TRACKING LOST: guidance paused"
+                        )
                     draw_object_box(
                         camera_display_region,
                         object_detection,
                         target_name,
                         object_xyz,
                         mirrored_display,
-                        cached=not object_visible,
+                        cached=not object_visible or object_tracker_lost,
                     )
                 else:
                     object_position_smoother.reset()
@@ -2684,7 +5258,9 @@ def main() -> None:
 
                 guidance = ""
                 aligned = False
-                if (
+                if object_tracker_lost:
+                    guidance = "TARGET TRACKING LOST"
+                elif (
                     palm_camera_center is None
                     and object_camera_center is not None
                     and hand_missing_with_object_long_enough
@@ -2728,9 +5304,16 @@ def main() -> None:
                             and object_detector_error is None
                         ),
                     )
+                    if object_tracker_lost_now:
+                        guidance_speaker.announce_once(
+                            "Target tracking lost."
+                        )
                     guidance_speaker.announce(guidance)
 
-                if object_display_center is not None:
+                if (
+                    object_display_center is not None
+                    and not object_tracker_lost
+                ):
                     # Draw through the camera-only view so a large alignment
                     # circle is clipped at the status-panel boundary.
                     cv2.circle(
@@ -2741,6 +5324,20 @@ def main() -> None:
                         3,
                         cv2.LINE_AA,
                     )
+                if (
+                    object_has_been_locked
+                    and args.initial_depth == "off"
+                    and not args.stereo_freeze_box
+                    and not args.monocular_depth
+                ):
+                    # Draw anchors last in the camera region so the product
+                    # box, hand skeleton, and guidance circle cannot obscure
+                    # the debug points and make them appear intermittent.
+                    draw_anchor_points(
+                        camera_display_region,
+                        anchor_motion.current_points(),
+                        mirrored_display,
+                    )
                 _draw_text(
                     display_frame,
                     guidance,
@@ -2749,7 +5346,48 @@ def main() -> None:
                     0.72,
                 )
 
-                if target_width_meters is None:
+                if args.vio_source == "camera":
+                    if object_detection is None:
+                        box_fraction_status = (
+                            "BOX SIZE: waiting for target; arm fallback at "
+                            f"{args.close_range_lock_fraction:.0%}"
+                        )
+                    else:
+                        _, _, displayed_box_width, displayed_box_height = (
+                            object_detection.box
+                        )
+                        width_fraction = displayed_box_width / max(1, width)
+                        height_fraction = displayed_box_height / max(1, height)
+                        size_fraction = max(width_fraction, height_fraction)
+                        if close_range_lock_active:
+                            lock_state = "FALLBACK LOCKED; recovery active"
+                        elif close_range_fallback_armed:
+                            lock_state = "FALLBACK ARMED; live tracking"
+                        else:
+                            lock_state = (
+                                f"arm at {args.close_range_lock_fraction:.0%}"
+                            )
+                        box_fraction_status = (
+                            f"BOX SIZE: {size_fraction:.0%} of frame "
+                            f"(W {width_fraction:.0%}, H {height_fraction:.0%}); "
+                            f"{lock_state}"
+                        )
+                    _draw_text(
+                        display_frame,
+                        box_fraction_status,
+                        status_y + 170,
+                        (
+                            (80, 255, 80)
+                            if close_range_lock_active
+                            else (
+                                (0, 220, 255)
+                                if close_range_fallback_armed
+                                else (225, 225, 225)
+                            )
+                        ),
+                        0.62,
+                    )
+                elif target_width_meters is None and not args.stereo_depth:
                     _draw_text(
                         display_frame,
                         "OBJECT XYZ/DISTANCE: disabled because width was skipped",
@@ -2831,8 +5469,8 @@ def main() -> None:
                 )
                 cv2.line(
                     display_frame,
-                    (0, STATUS_PANEL_HEIGHT - 1),
-                    (width - 1, STATUS_PANEL_HEIGHT - 1),
+                    (0, status_panel_height - 1),
+                    (width - 1, status_panel_height - 1),
                     (110, 110, 110),
                     2,
                     cv2.LINE_AA,
@@ -2872,12 +5510,30 @@ def main() -> None:
     except KeyboardInterrupt:
         print("Hand guidance stopped by Ctrl-C.")
     finally:
+        if camera_only_vio is not None:
+            camera_only_vio.close()
+        if live_vio is not None:
+            live_vio.close()
+        if vio_pose_provider is not None:
+            vio_pose_provider.close()
+        if imu_reader is not None:
+            imu_reader.stop()
+        if ultrasonic_reader is not None:
+            ultrasonic_reader.stop()
         if guidance_speaker is not None:
             guidance_speaker.close()
         if preview_executor is not None:
             preview_executor.shutdown(wait=True, cancel_futures=True)
+        if monocular_depth_executor is not None:
+            monocular_depth_executor.shutdown(wait=True, cancel_futures=True)
+        if initial_depth_executor is not None:
+            initial_depth_executor.shutdown(wait=True, cancel_futures=True)
+        if initial_depth_provider is not None:
+            initial_depth_provider.close()
         object_executor.shutdown(wait=True, cancel_futures=True)
         capture.release()
+        if stereo_capture is not None:
+            stereo_capture.release()
         cv2.destroyAllWindows()
 
 

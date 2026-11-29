@@ -10,4 +10,6 @@ opencv-python
 paddleocr[all]
 paddlepaddle
 pillow
+pyttsx3
+pyserial
 transformers>=4.57.0

@@ -34,3 +34,8 @@ Thumbs.db
 
 # Generated detection results
 hand_object_detection/*_test_output/
+
+# Hardware-specific stereo calibration
+hand_object_detection/stereo_calibration.npz
+hand_object_detection/stereo_calibration_images/
+hand_object_detection/stereo_camera_debug/

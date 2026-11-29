@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import signal
 import threading
 import time
 import urllib.parse
@@ -26,6 +27,7 @@ from hand_orientation import (
     DEFAULT_QWEN_MAX_NEW_TOKENS,
     DEFAULT_QWEN_MODEL,
     DEFAULT_QWEN_QUANTIZATION,
+    DEFAULT_QWEN_SLOW_SECONDS,
     DEFAULT_QWEN_UPLOAD_WIDTH,
     DEFAULT_OCR_FUZZY_THRESHOLD,
     DEFAULT_OCR_MIN_CONFIDENCE,
@@ -40,7 +42,11 @@ MAX_JPEG_BYTES = 10 * 1024 * 1024
 class ObjectDetectionHTTPServer(ThreadingHTTPServer):
     """Serve detection and debug-preview requests on the private USB link."""
 
-    daemon_threads = True
+    # Let in-flight Qwen/SigLIP requests finish during shutdown.  Killing a
+    # daemon request thread while PyTorch is using a multiprocessing semaphore
+    # can make Python's resource tracker report a leaked semaphore at exit.
+    daemon_threads = False
+    block_on_close = True
 
     def __init__(
         self,
@@ -136,6 +142,7 @@ class ObjectDetectionRequestHandler(BaseHTTPRequestHandler):
         try:
             with self.server.detection_lock:
                 detection = self.server.detector.detect(frame)
+                detection_reason = self.server.detector.last_result_reason
         except Exception as error:
             self.log_error("Object detection failed: %s", error)
             self._send_json(
@@ -168,10 +175,20 @@ class ObjectDetectionRequestHandler(BaseHTTPRequestHandler):
                 "latency_seconds": round(latency_seconds, 3),
                 "source_size": [frame_width, frame_height],
             }
+        payload.update(
+            {
+                "reason": detection_reason,
+                "message": (
+                    "Detection may take longer."
+                    if latency_seconds > DEFAULT_QWEN_SLOW_SECONDS
+                    else None
+                ),
+            }
+        )
         self._send_json(HTTPStatus.OK, payload)
         print(
             f"{payload['status']}: {self.server.target_name}; "
-            f"{latency_seconds:.2f}s"
+            f"{latency_seconds:.2f}s; reason={payload['reason']}"
         )
 
     def _read_jpeg(self) -> np.ndarray | None:
@@ -319,6 +336,14 @@ def main() -> None:
     if not target_name:
         raise SystemExit("--object cannot be empty")
 
+    shutdown_requested = threading.Event()
+
+    def request_shutdown(_signum: int, _frame: object) -> None:
+        """Route launcher termination through the normal cleanup path."""
+        shutdown_requested.set()
+
+    previous_sigterm_handler = signal.signal(signal.SIGTERM, request_shutdown)
+
     detector = QwenSiglipObjectDetector(
         target_name=target_name,
         model_id=args.qwen_model,
@@ -360,7 +385,7 @@ def main() -> None:
     server_thread.start()
     window_name = f"Pi Hand Guidance Debug - {target_name}"
     try:
-        while server_thread.is_alive():
+        while server_thread.is_alive() and not shutdown_requested.is_set():
             if args.no_preview:
                 time.sleep(0.1)
                 continue
@@ -382,6 +407,7 @@ def main() -> None:
         server.server_close()
         if not args.no_preview:
             cv2.destroyAllWindows()
+        signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
 
 if __name__ == "__main__":

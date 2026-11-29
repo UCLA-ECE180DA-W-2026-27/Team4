@@ -52,9 +52,9 @@ SERVER_ARGS=(
 )
 if [[ "$USE_OCR" -eq 1 ]]; then
     SERVER_ARGS+=(--ocr-verify)
-    echo "Apple Vision OCR verification enabled for this branded product."
+    echo "PaddleOCR verification enabled for this branded product."
 else
-    echo "Apple Vision OCR verification disabled (generic-object mode)."
+    echo "PaddleOCR verification disabled (generic-object mode)."
 fi
 "$MAC_PYTHON" "${SERVER_ARGS[@]}" &
 SERVER_PID=$!
@@ -85,7 +85,11 @@ printf -v REMOTE_TARGET '%q' "$TARGET_NAME"
 printf -v REMOTE_URL '%q' "http://$MAC_USB_IP:$SERVER_PORT/detect"
 printf -v REMOTE_PYTHON '%q' "$PI_PYTHON"
 
-ssh -t "$PI_SSH_HOST" \
+set +e
+ssh \
+    -o ServerAliveInterval=5 \
+    -o ServerAliveCountMax=3 \
+    -t "$PI_SSH_HOST" \
     "cd /home/piuser/180DATeam4/hand_object_detection && \
     $REMOTE_PYTHON hand_orientation.py \
       --pi \
@@ -95,4 +99,18 @@ ssh -t "$PI_SSH_HOST" \
       --remote-url $REMOTE_URL \
       --object $REMOTE_TARGET \
       --speak-guidance \
-      --no-local-display"
+      --no-local-display; \
+    REMOTE_STATUS=\$?; \
+    echo \"Pi hand-guidance process exited with status \$REMOTE_STATUS.\" >&2; \
+    exit \$REMOTE_STATUS"
+SSH_STATUS=$?
+set -e
+
+if [[ "$SSH_STATUS" -eq 0 ]]; then
+    echo "Pi hand guidance ended normally (SSH status 0)." >&2
+else
+    echo "Pi hand guidance stopped unexpectedly (SSH status $SSH_STATUS)." >&2
+    echo "Check the preceding Pi traceback or SSH error for the cause." >&2
+fi
+
+exit "$SSH_STATUS"
