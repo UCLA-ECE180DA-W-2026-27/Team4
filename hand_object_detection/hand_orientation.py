@@ -8,7 +8,8 @@ Coordinate convention follows OpenCV's camera frame:
 * +Z: forward from the camera into the scene
 
 MediaPipe tracks the palm. By default, local Qwen 4B grounds a generic object
-from a text prompt and SigLIP verifies the proposed crop. The first verified
+from a text prompt and SigLIP verifies the proposed crop. With ``--ocr-verify``,
+PaddleOCR replaces SigLIP for branded-product verification. The first verified
 product remains the immutable target until the hand leaves the camera frame.
 CSRT follows a newly detected target only until its first hand occlusion; nearby
 shelf features then become the sole tracker for that target. A fresh Qwen
@@ -1771,7 +1772,7 @@ class YoloE26ObjectDetector:
 
 
 class QwenSiglipObjectDetector:
-    """Ground an object with Qwen and verify its crop with SigLIP and OCR."""
+    """Ground with Qwen, then verify with either SigLIP or PaddleOCR."""
 
     def __init__(
         self,
@@ -1845,15 +1846,7 @@ class QwenSiglipObjectDetector:
             f"Qwen loaded with {runtime_description} in "
             f"{self._qwen.load_seconds:.2f}s."
         )
-        print(f"Loading SigLIP verifier: {siglip_model_id}")
-        self._siglip = SiglipCropVerifier(
-            model_id=siglip_model_id,
-            minimum_margin=siglip_min_margin,
-        )
-        print(
-            f"SigLIP loaded and warmed on {self._siglip.device} in "
-            f"{self._siglip.load_seconds:.2f}s."
-        )
+        self._siglip = None
         self._ocr = None
         if ocr_verify:
             self._ocr = PaddleTextVerifier(
@@ -1865,9 +1858,21 @@ class QwenSiglipObjectDetector:
                 f"(fuzzy threshold {ocr_fuzzy_threshold:.2f}, "
                 f"minimum confidence {ocr_min_confidence:.2f})."
             )
+            print("Verification pipeline: Qwen + PaddleOCR (SigLIP disabled).")
+        else:
+            print(f"Loading SigLIP verifier: {siglip_model_id}")
+            self._siglip = SiglipCropVerifier(
+                model_id=siglip_model_id,
+                minimum_margin=siglip_min_margin,
+            )
+            print(
+                f"SigLIP loaded and warmed on {self._siglip.device} in "
+                f"{self._siglip.load_seconds:.2f}s."
+            )
+            print("Verification pipeline: Qwen + SigLIP.")
 
     def detect(self, frame: np.ndarray) -> ObjectDetection | None:
-        """Return the first box accepted by SigLIP and optional PaddleOCR."""
+        """Return the first box accepted by the selected verifier."""
         self.last_ocr_match = None
         self.last_ocr_text = None
         self.last_result_reason = None
@@ -1881,16 +1886,17 @@ class QwenSiglipObjectDetector:
             return None
 
         candidate = detections[0]
-        verification = self._siglip.verify(
-            frame,
-            candidate,
-            self.target_name,
-            (self.target_name,),
-        )
-        if not verification.matched:
-            self.last_result_reason = "siglip_rejected"
-            print("SigLIP rejected the Qwen box; rescanning a fresh frame.")
-            return None
+        if self._siglip is not None:
+            verification = self._siglip.verify(
+                frame,
+                candidate,
+                self.target_name,
+                (self.target_name,),
+            )
+            if not verification.matched:
+                self.last_result_reason = "siglip_rejected"
+                print("SigLIP rejected the Qwen box; rescanning a fresh frame.")
+                return None
 
         if self._ocr is not None:
             self.last_ocr_match, self.last_ocr_text = self._ocr.verify(
@@ -2567,6 +2573,7 @@ def draw_object_box(
     object_xyz: np.ndarray | None,
     mirrored: bool,
     cached: bool = False,
+    overlay_color: tuple[int, int, int] | None = None,
 ) -> None:
     """Draw the selected object's OpenCV bounding box and estimated center."""
     frame_height, frame_width = frame.shape[:2]
@@ -2577,7 +2584,11 @@ def draw_object_box(
     right = min(frame_width - 1, left + box_width)
     bottom = min(frame_height - 1, top + box_height)
     center = _display_object_center(detection, frame_width, mirrored)
-    color = (0, 220, 255) if cached else (80, 255, 80)
+    color = (
+        overlay_color
+        if overlay_color is not None
+        else ((0, 220, 255) if cached else (80, 255, 80))
+    )
     cv2.rectangle(frame, (left, top), (right, bottom), color, 3, cv2.LINE_AA)
     cv2.circle(frame, center, 9, color, -1, cv2.LINE_AA)
     label = target_name
@@ -2847,6 +2858,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--detect-once",
+        action="store_true",
+        help=(
+            "Submit exactly one object-detection request and print its "
+            "camera-frame-to-result latency without rescanning; a successful "
+            "box freezes the debug display until Ctrl-C, while a miss leaves "
+            "the live preview running"
+        ),
+    )
+    parser.add_argument(
         "--close-range-lock-fraction",
         type=float,
         default=DEFAULT_CLOSE_RANGE_LOCK_FRACTION,
@@ -2990,7 +3011,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ocr-verify",
         action="store_true",
-        help="Verify a branded product using PaddleOCR",
+        help=(
+            "Verify a branded product using PaddleOCR instead of SigLIP; "
+            "without this flag Qwen uses SigLIP"
+        ),
     )
     parser.add_argument(
         "--ocr-fuzzy-threshold",
@@ -3542,6 +3566,13 @@ def main() -> None:
                 f"{args.ultrasonic_role} measurement and falls back safely "
                 "when the sensor data is stale, unstable, or inconsistent."
             )
+    if args.detect_once:
+        print(
+            "One-shot detection timing enabled: exactly one detector request "
+            "will run; depth initialization, tracking, guidance, and "
+            "redetection are excluded from the reported latency. A successful "
+            "result will freeze after the box is rendered; use Ctrl-C to stop."
+        )
     if args.print_xyz:
         print(
             "timestamp_ms,palm_x,palm_y,palm_z,object_x,object_y,object_z,"
@@ -3575,7 +3606,19 @@ def main() -> None:
         max_workers=1,
         thread_name_prefix="object-detection",
     )
-    object_future: Future[ObjectDetection | None] | None = None
+
+    def run_timed_object_detection(
+        frame: np.ndarray,
+    ) -> tuple[ObjectDetection | None, float, float]:
+        """Run one detector request and retain its exact worker timestamps."""
+        detector_started_at = time.perf_counter()
+        detection = object_detector.detect(frame)
+        detector_finished_at = time.perf_counter()
+        return detection, detector_started_at, detector_finished_at
+
+    object_future: (
+        Future[tuple[ObjectDetection | None, float, float]] | None
+    ) = None
     object_detection_started_at: float | None = None
     object_detection_capture_frame: np.ndarray | None = None
     object_detection_depth_frames: list[np.ndarray] = []
@@ -3591,6 +3634,9 @@ def main() -> None:
     rescan_next_frame = False
     last_detection_reason: str | None = None
     last_detection_latency_seconds: float | None = None
+    last_displayed_running_latency_seconds: float | None = None
+    one_shot_result_ready = False
+    one_shot_detection_found = False
     last_server_latency_seconds: float | None = None
     last_round_trip_seconds: float | None = None
     stereo_box_measurement: StereoBoxMeasurement | None = None
@@ -3945,8 +3991,22 @@ def main() -> None:
                 if object_future is not None and object_future.done():
                     object_detection_ran = True
                     completed_request_started_at = object_detection_started_at
+                    completed_pipeline_seconds = (
+                        time.perf_counter() - completed_request_started_at
+                        if completed_request_started_at is not None
+                        else None
+                    )
+                    completed_detection_found = False
+                    completed_detector_started_at: float | None = None
+                    completed_detector_finished_at: float | None = None
+                    one_shot_endpoint_at: float | None = None
+                    one_shot_endpoint_label = "result processed"
                     try:
-                        current_object_detection = object_future.result()
+                        (
+                            current_object_detection,
+                            completed_detector_started_at,
+                            completed_detector_finished_at,
+                        ) = object_future.result()
                         object_detector_error = None
                         last_detection_reason = getattr(
                             object_detector,
@@ -3954,6 +4014,7 @@ def main() -> None:
                             None,
                         )
                         object_visible = current_object_detection is not None
+                        completed_detection_found = object_visible
                         if current_object_detection is not None:
                             object_lock_capture_pose = object_detection_capture_pose
                             object_lock_initial_box = current_object_detection.box
@@ -3988,7 +4049,8 @@ def main() -> None:
                                     f"{vio_rotation_degrees:.1f} degrees."
                                 )
                             if (
-                                initial_depth_provider is not None
+                                not args.detect_once
+                                and initial_depth_provider is not None
                                 and initial_depth_executor is not None
                                 and object_detection_capture_frame is not None
                             ):
@@ -4114,7 +4176,10 @@ def main() -> None:
                                             "Anchor motion compensation could "
                                             f"not initialize: {error}"
                                         )
-                            if guidance_speaker is not None:
+                            if (
+                                guidance_speaker is not None
+                                and not args.detect_once
+                            ):
                                 # Dispatch the success event as soon as Qwen
                                 # and its verifier return. Do not wait for box
                                 # calculations, drawing, or the rest of this
@@ -4133,12 +4198,18 @@ def main() -> None:
                                 left + box_width // 2,
                                 top + box_height // 2,
                             )
+                            target_radius_calculated_at = time.perf_counter()
+                            one_shot_endpoint_at = target_radius_calculated_at
+                            one_shot_endpoint_label = "target radius calculated"
                             if completed_request_started_at is not None:
                                 # End timing as soon as the Pi has calculated
                                 # the target circle. Debug drawing, preview
                                 # transfer, and speech are deliberately excluded.
                                 last_detection_latency_seconds = (
-                                    time.perf_counter()
+                                    target_radius_calculated_at
+                                    - completed_request_started_at
+                                    if args.detect_once
+                                    else time.perf_counter()
                                     - completed_request_started_at
                                 )
                                 timing_breakdown: list[str] = []
@@ -4166,18 +4237,19 @@ def main() -> None:
                                     if timing_breakdown
                                     else ""
                                 )
-                                print(
-                                    "Detection latency "
-                                    "(Pi camera frame to calculated target radius): "
-                                    f"{last_detection_latency_seconds:.2f}s; "
-                                    f"center={calculated_target_center}, "
-                                    f"radius={alignment_radius_pixels}px"
-                                    f"{breakdown_suffix}"
-                                )
-                                print(
-                                    "Object locked; camera and MediaPipe hand "
-                                    "guidance are still running."
-                                )
+                                if not args.detect_once:
+                                    print(
+                                        "Detection latency "
+                                        "(Pi camera frame to calculated target radius): "
+                                        f"{last_detection_latency_seconds:.2f}s; "
+                                        f"center={calculated_target_center}, "
+                                        f"radius={alignment_radius_pixels}px"
+                                        f"{breakdown_suffix}"
+                                    )
+                                    print(
+                                        "Object locked; camera and MediaPipe hand "
+                                        "guidance are still running."
+                                    )
                         elif completed_request_started_at is not None:
                             consecutive_object_misses += 1
                             object_not_detected_confirmed_now = (
@@ -4198,23 +4270,36 @@ def main() -> None:
                                     "waiting for confirmation."
                                 )
                             no_detection_seconds = (
-                                time.perf_counter()
+                                completed_pipeline_seconds
+                                if args.detect_once
+                                else time.perf_counter()
                                 - completed_request_started_at
                             )
                             last_detection_latency_seconds = (
                                 no_detection_seconds
                             )
-                            if last_detection_reason == "siglip_rejected":
+                            one_shot_endpoint_at = time.perf_counter()
+                            if (
+                                last_detection_reason
+                                in {"siglip_rejected", "ocr_rejected"}
+                                and not args.detect_once
+                            ):
                                 rescan_next_frame = True
+                                rejected_by = (
+                                    "PaddleOCR"
+                                    if last_detection_reason == "ocr_rejected"
+                                    else "SigLIP"
+                                )
                                 print(
-                                    "SigLIP rejected the candidate; "
+                                    f"{rejected_by} rejected the candidate; "
                                     "rescanning the next camera frame."
                                 )
-                            print(
-                                "No-detection response latency "
-                                "(Pi camera frame to result): "
-                                f"{no_detection_seconds:.2f}s"
-                            )
+                            if not args.detect_once:
+                                print(
+                                    "No-detection response latency "
+                                    "(Pi camera frame to result): "
+                                    f"{no_detection_seconds:.2f}s"
+                                )
                     except Exception as error:
                         object_visible = False
                         object_detector_error = str(error)
@@ -4222,15 +4307,19 @@ def main() -> None:
                         print(f"Object detection failed: {error}")
                         if completed_request_started_at is not None:
                             failed_seconds = (
-                                time.perf_counter()
+                                completed_pipeline_seconds
+                                if args.detect_once
+                                else time.perf_counter()
                                 - completed_request_started_at
                             )
                             last_detection_latency_seconds = failed_seconds
-                            print(
-                                "Failed detection request latency "
-                                "(Pi camera frame to error): "
-                                f"{failed_seconds:.2f}s"
-                            )
+                            one_shot_endpoint_at = time.perf_counter()
+                            if not args.detect_once:
+                                print(
+                                    "Failed detection request latency "
+                                    "(Pi camera frame to error): "
+                                    f"{failed_seconds:.2f}s"
+                                )
                     finally:
                         object_detection_started_at = None
                         object_detection_capture_frame = None
@@ -4247,6 +4336,107 @@ def main() -> None:
                             None,
                         )
                     object_future = None
+
+                    if args.detect_once:
+                        if object_detector_error is not None:
+                            one_shot_result = "error"
+                        elif completed_detection_found:
+                            one_shot_result = "detected"
+                        else:
+                            one_shot_result = "not_detected"
+                        one_shot_detection_found = completed_detection_found
+                        final_pipeline_seconds = (
+                            one_shot_endpoint_at - completed_request_started_at
+                            if (
+                                one_shot_endpoint_at is not None
+                                and completed_request_started_at is not None
+                            )
+                            else completed_pipeline_seconds
+                        )
+                        if final_pipeline_seconds is not None:
+                            last_detection_latency_seconds = final_pipeline_seconds
+                        latency_text = (
+                            f"{final_pipeline_seconds:.3f}s"
+                            if final_pipeline_seconds is not None
+                            else "unavailable"
+                        )
+                        reason = last_detection_reason or one_shot_result
+                        print(
+                            "ONE-SHOT DETECTION RESULT: "
+                            f"{one_shot_result}; latency={latency_text}; "
+                            f"reason={reason}",
+                            flush=True,
+                        )
+                        if (
+                            completed_request_started_at is not None
+                            and completed_detector_started_at is not None
+                            and completed_detector_finished_at is not None
+                            and one_shot_endpoint_at is not None
+                        ):
+                            before_detector_seconds = max(
+                                0.0,
+                                completed_detector_started_at
+                                - completed_request_started_at,
+                            )
+                            detector_seconds = max(
+                                0.0,
+                                completed_detector_finished_at
+                                - completed_detector_started_at,
+                            )
+                            after_detector_seconds = max(
+                                0.0,
+                                one_shot_endpoint_at
+                                - completed_detector_finished_at,
+                            )
+                            print(
+                                "ONE-SHOT LATENCY BREAKDOWN:\n"
+                                "  1. Camera frame received -> detector start: "
+                                f"{before_detector_seconds:.3f}s\n"
+                                "  2. Qwen + verifier detector: "
+                                f"{detector_seconds:.3f}s\n"
+                                "  3. Detector finished -> "
+                                f"{one_shot_endpoint_label}: "
+                                f"{after_detector_seconds:.3f}s\n"
+                                "  TOTAL. Camera frame received -> "
+                                f"{one_shot_endpoint_label}: "
+                                f"{final_pipeline_seconds:.3f}s",
+                                flush=True,
+                            )
+                        if (
+                            last_displayed_running_latency_seconds is not None
+                            and final_pipeline_seconds is not None
+                        ):
+                            display_refresh_gap_seconds = max(
+                                0.0,
+                                final_pipeline_seconds
+                                - last_displayed_running_latency_seconds,
+                            )
+                            print(
+                                "DEBUG DISPLAY TIMING (not part of latency):\n"
+                                "  Last rendered running-stopwatch sample: "
+                                f"{last_displayed_running_latency_seconds:.3f}s\n"
+                                "  Time from that display sample to the final "
+                                "target/result: "
+                                f"{display_refresh_gap_seconds:.3f}s",
+                                flush=True,
+                            )
+                        if completed_detection_found:
+                            print(
+                                "Detection box will be rendered and frozen. "
+                                "Press Ctrl-C in the terminal to close.",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                "No detection box is available to freeze. "
+                                "The live preview will continue without "
+                                "rescanning; press Ctrl-C to close.",
+                                flush=True,
+                            )
+                        # Allow one final annotated render.  A successful box
+                        # is then held exactly as drawn; a miss keeps the live
+                        # preview active without submitting another request.
+                        one_shot_result_ready = True
 
                 if initial_depth_future is not None and initial_depth_future.done():
                     try:
@@ -4819,6 +5009,7 @@ def main() -> None:
                 )
                 if (
                     object_future is None
+                    and not one_shot_result_ready
                     and object_search_enabled
                     and not object_has_been_locked
                     and not object_announcement_active
@@ -4829,6 +5020,7 @@ def main() -> None:
                     )
                 ):
                     object_detection_started_at = frame_received_at
+                    last_displayed_running_latency_seconds = None
                     object_detection_capture_pose = (
                         VioPose.identity(frame_pose_timestamp)
                         if args.vio_source == "camera"
@@ -4840,7 +5032,7 @@ def main() -> None:
                     ]
                     slow_warning_announced_for_request = False
                     object_future = object_executor.submit(
-                        object_detector.detect,
+                        run_timed_object_detection,
                         object_detection_capture_frame,
                     )
                     rescan_next_frame = False
@@ -4995,6 +5187,19 @@ def main() -> None:
                 object_display_center: tuple[int, int] | None = None
                 object_camera_center: tuple[int, int] | None = None
                 object_status = f"OBJECT ({target_name}): not detected"
+                # Use the box and target-circle color as a compact indication
+                # of the active target-position source. Monocular depth owns
+                # the target while its initial 3D estimate is being formed;
+                # live IMU-assisted VIO takes ownership once it can reproject
+                # that target into the current camera frame.
+                tracking_overlay_color: tuple[int, int, int] | None = None
+                if args.initial_depth == "monocular" or args.monocular_depth:
+                    tracking_overlay_color = (80, 255, 80)  # green (BGR)
+                if (
+                    args.vio_source == "live"
+                    and current_target_projection is not None
+                ):
+                    tracking_overlay_color = (0, 220, 255)  # yellow (BGR)
                 if object_detection is not None:
                     confidence_suffix = (
                         ""
@@ -5148,7 +5353,8 @@ def main() -> None:
                                 f"OBJECT ({target_name}): XYZ unavailable"
                             )
                     if (
-                        last_detection_reason == "siglip_rejected"
+                        last_detection_reason
+                        in {"siglip_rejected", "ocr_rejected"}
                         and object_search_enabled
                     ):
                         object_status = (
@@ -5208,12 +5414,16 @@ def main() -> None:
                         object_xyz,
                         mirrored_display,
                         cached=not object_visible or object_tracker_lost,
+                        overlay_color=tracking_overlay_color,
                     )
                 else:
                     object_position_smoother.reset()
                     if object_detector_error is not None:
                         object_status = "OBJECT DETECTOR ERROR: see terminal"
-                    elif last_detection_reason == "siglip_rejected":
+                    elif last_detection_reason in {
+                        "siglip_rejected",
+                        "ocr_rejected",
+                    }:
                         object_status = "OBJECT: STILL SEARCHING"
                     elif object_future is not None:
                         object_status = f"OBJECT ({target_name}): searching"
@@ -5270,7 +5480,8 @@ def main() -> None:
                     guidance = "GUIDANCE WAITING: show palm"
                 elif (
                     object_camera_center is None
-                    and last_detection_reason == "siglip_rejected"
+                    and last_detection_reason
+                    in {"siglip_rejected", "ocr_rejected"}
                 ):
                     guidance = "STILL SEARCHING"
                 elif palm_camera_center is None:
@@ -5320,7 +5531,15 @@ def main() -> None:
                         camera_display_region,
                         object_display_center,
                         alignment_radius_pixels,
-                        (80, 255, 80) if aligned else (0, 220, 255),
+                        (
+                            tracking_overlay_color
+                            if tracking_overlay_color is not None
+                            else (
+                                (80, 255, 80)
+                                if aligned
+                                else (0, 220, 255)
+                            )
+                        ),
                         3,
                         cv2.LINE_AA,
                     )
@@ -5434,6 +5653,10 @@ def main() -> None:
                     elapsed_detection_seconds = (
                         time.perf_counter() - object_detection_started_at
                     )
+                    if not args.no_local_display:
+                        last_displayed_running_latency_seconds = (
+                            elapsed_detection_seconds
+                        )
                     latency_status = (
                         f"{detector_stopwatch_label}: "
                         f"{elapsed_detection_seconds:.2f} s (running)"
@@ -5441,7 +5664,7 @@ def main() -> None:
                 elif last_detection_latency_seconds is not None:
                     latency_status = (
                         f"{detector_stopwatch_label}: "
-                        f"{last_detection_latency_seconds:.2f} s (last result)"
+                        f"{last_detection_latency_seconds:.3f} s (last result)"
                     )
                 else:
                     latency_status = f"{detector_stopwatch_label}: waiting"
@@ -5456,9 +5679,13 @@ def main() -> None:
                 cv2.putText(
                     display_frame,
                     (
-                        "Axes: +X left, +Y up, +Z forward - press Q or Esc to quit"
-                        if not args.no_local_display
-                        else "Axes: +X left, +Y up, +Z forward - Ctrl-C to quit"
+                        "DETECTION FROZEN - press Ctrl-C in the terminal to quit"
+                        if one_shot_result_ready and one_shot_detection_found
+                        else (
+                            "Axes: +X left, +Y up, +Z forward - press Q or Esc to quit"
+                            if not args.no_local_display
+                            else "Axes: +X left, +Y up, +Z forward - Ctrl-C to quit"
+                        )
                     ),
                     (18, status_y + 236),
                     cv2.FONT_HERSHEY_SIMPLEX,
@@ -5507,6 +5734,16 @@ def main() -> None:
                             "pressed in the camera window."
                         )
                         break
+                if one_shot_result_ready and one_shot_detection_found:
+                    # Hold this exact annotated frame.  Do not capture another
+                    # frame, move the box, or terminate automatically; Ctrl-C
+                    # remains the deliberate end of the diagnostic run.
+                    while True:
+                        if not args.no_local_display:
+                            cv2.imshow(window_name, display_frame)
+                            cv2.waitKey(50)
+                        else:
+                            time.sleep(0.05)
     except KeyboardInterrupt:
         print("Hand guidance stopped by Ctrl-C.")
     finally:

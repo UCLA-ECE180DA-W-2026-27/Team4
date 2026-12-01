@@ -353,7 +353,7 @@ class MediaReader:
 
 
 class ProductDetectionPipeline:
-    """Load Qwen, SigLIP, and optional OCR once for all trials."""
+    """Use Qwen+SigLIP for generic and Qwen+OCR for branded trials."""
 
     def __init__(self, args: argparse.Namespace, trials: Sequence[Trial]) -> None:
         from hand_orientation import default_qwen_model, resolve_qwen_backend
@@ -382,12 +382,14 @@ class ProductDetectionPipeline:
             )
         print(f"Qwen loaded in {self._qwen.load_seconds:.2f}s.")
 
-        print(f"Loading SigLIP once: {args.siglip_model}")
-        self._siglip = SiglipCropVerifier(
-            model_id=args.siglip_model,
-            minimum_margin=args.siglip_min_margin,
-        )
-        print(f"SigLIP loaded in {self._siglip.load_seconds:.2f}s.")
+        self._siglip = None
+        if any(trial.target_type != "branded" for trial in trials):
+            print(f"Loading SigLIP once: {args.siglip_model}")
+            self._siglip = SiglipCropVerifier(
+                model_id=args.siglip_model,
+                minimum_margin=args.siglip_min_margin,
+            )
+            print(f"SigLIP loaded in {self._siglip.load_seconds:.2f}s.")
         self._competitors = tuple(dict.fromkeys(trial.target for trial in trials))
 
         self._ocr = None
@@ -428,24 +430,6 @@ class ProductDetectionPipeline:
             candidate = detections[0]
             height, width = frame.shape[:2]
             candidate_box = self._pixel_box(candidate.box_2d, width, height)
-            verification = self._siglip.verify(
-                frame,
-                candidate,
-                trial.target,
-                self._competitors,
-            )
-            siglip_match = verification.matched
-            if not siglip_match:
-                return DetectionResult(
-                    box_xyxy=None,
-                    reason="siglip_rejected",
-                    qwen_candidate=candidate_box,
-                    siglip_match=False,
-                    ocr_match=None,
-                    ocr_text=None,
-                    inference_seconds=time.perf_counter() - started,
-                )
-
             if trial.target_type == "branded":
                 assert self._ocr is not None
                 ocr_match, ocr_text = self._ocr.verify(
@@ -458,9 +442,28 @@ class ProductDetectionPipeline:
                         box_xyxy=None,
                         reason="ocr_rejected",
                         qwen_candidate=candidate_box,
-                        siglip_match=True,
+                        siglip_match=None,
                         ocr_match=False,
                         ocr_text=ocr_text,
+                        inference_seconds=time.perf_counter() - started,
+                    )
+            else:
+                assert self._siglip is not None
+                verification = self._siglip.verify(
+                    frame,
+                    candidate,
+                    trial.target,
+                    self._competitors,
+                )
+                siglip_match = verification.matched
+                if not siglip_match:
+                    return DetectionResult(
+                        box_xyxy=None,
+                        reason="siglip_rejected",
+                        qwen_candidate=candidate_box,
+                        siglip_match=False,
+                        ocr_match=None,
+                        ocr_text=None,
                         inference_seconds=time.perf_counter() - started,
                     )
 
@@ -468,7 +471,7 @@ class ProductDetectionPipeline:
                 box_xyxy=candidate_box,
                 reason="detected",
                 qwen_candidate=candidate_box,
-                siglip_match=True,
+                siglip_match=siglip_match,
                 ocr_match=ocr_match,
                 ocr_text=ocr_text,
                 inference_seconds=time.perf_counter() - started,
@@ -642,6 +645,19 @@ def summarize_scores(scores: Sequence[TrialScore]) -> dict[str, object]:
         for score in scores
         if score.center_inside_target is not None
     ]
+    # A source-reading failure is represented by 0.0 seconds because the
+    # detection pipeline never ran. Exclude those entries while preserving
+    # the duration of detector attempts that returned an error.
+    inference_times = [
+        score.inference_seconds
+        for score in scores
+        if score.inference_seconds > 0.0
+    ]
+    detected_inference_times = [
+        score.inference_seconds
+        for score in scores
+        if score.reason == "detected" and score.inference_seconds > 0.0
+    ]
     return {
         "trials": len(scores),
         "true_positive": tp,
@@ -674,6 +690,36 @@ def summarize_scores(scores: Sequence[TrialScore]) -> dict[str, object]:
             if score.distractor_type.casefold().replace(" ", "_")
             == "wrong_variant"
         ),
+        "inference_timing": {
+            "definition": "Qwen + SigLIP + optional OCR; excludes model loading and media decoding",
+            "measured_trials": len(inference_times),
+            "total_seconds": (
+                float(np.sum(inference_times)) if inference_times else None
+            ),
+            "mean_seconds": (
+                float(np.mean(inference_times)) if inference_times else None
+            ),
+            "median_seconds": (
+                float(np.median(inference_times)) if inference_times else None
+            ),
+            "p95_seconds": (
+                float(np.percentile(inference_times, 95))
+                if inference_times
+                else None
+            ),
+            "minimum_seconds": (
+                float(np.min(inference_times)) if inference_times else None
+            ),
+            "maximum_seconds": (
+                float(np.max(inference_times)) if inference_times else None
+            ),
+            "detected_trials": len(detected_inference_times),
+            "detected_mean_seconds": (
+                float(np.mean(detected_inference_times))
+                if detected_inference_times
+                else None
+            ),
+        },
     }
 
 
@@ -730,6 +776,8 @@ def draw_trial(
     status = f"{trial.trial_id}: {score.outcome.replace('_', ' ').upper()}"
     if score.best_iou is not None:
         status += f" | IoU {score.best_iou:.2f}"
+    if score.inference_seconds > 0.0:
+        status += f" | {score.inference_seconds:.2f}s"
     cv2.rectangle(annotated, (0, 0), (annotated.shape[1], 48), (15, 15, 15), -1)
     cv2.putText(
         annotated,
@@ -998,7 +1046,9 @@ def main() -> int:
             )
             print(
                 f"[{index}/{len(trials)}] {trial.trial_id}: "
-                f"{preliminary_score.outcome}{iou_text}{error_text}"
+                f"{preliminary_score.outcome}{iou_text}; "
+                f"inference={preliminary_score.inference_seconds:.2f}s"
+                f"{error_text}"
             )
     finally:
         reader.close()
@@ -1052,6 +1102,15 @@ def main() -> int:
     )
     print(f"F1: {format_metric(overall['f1'])}")
     print(f"Correct independent trials: {format_metric(overall['trial_accuracy'])}")
+    inference_timing = overall["inference_timing"]
+    if inference_timing["mean_seconds"] is not None:
+        print(
+            "Inference time: "
+            f"mean={inference_timing['mean_seconds']:.2f}s, "
+            f"median={inference_timing['median_seconds']:.2f}s, "
+            f"p95={inference_timing['p95_seconds']:.2f}s "
+            f"over {inference_timing['measured_trials']} trial(s)"
+        )
     print(f"Per-trial CSV: {results_csv_path}")
     print(f"Full summary: {summary_path}")
     for graph_path in graph_paths:

@@ -288,7 +288,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ocr-verify",
         action="store_true",
-        help="Require PaddleOCR to match an exact branded product",
+        help=(
+            "Use PaddleOCR instead of SigLIP to verify an exact branded "
+            "product"
+        ),
     )
     parser.add_argument(
         "--ocr-fuzzy-threshold",
@@ -369,8 +372,8 @@ def main() -> None:
         f"Qwen backend: {detector.backend}; model: {detector.model_id}"
     )
     print(
-        "PaddleOCR verification: "
-        f"{'enabled' if args.ocr_verify else 'disabled'}"
+        "Verification pipeline: "
+        f"Qwen + {'PaddleOCR' if args.ocr_verify else 'SigLIP'}"
     )
     print(f"Health check: http://{args.host}:{args.port}/health")
     print(f"Pi endpoint: http://{args.host}:{args.port}/detect")

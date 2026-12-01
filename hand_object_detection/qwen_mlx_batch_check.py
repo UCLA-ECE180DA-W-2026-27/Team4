@@ -98,11 +98,34 @@ class SiglipCropVerifier:
         else:
             self.device = "cpu"
         load_started = time.perf_counter()
-        self._classifier = pipeline(
-            task="zero-shot-image-classification",
-            model=model_id,
-            device=self.device,
-        )
+        pipeline_options = {
+            "task": "zero-shot-image-classification",
+            "model": model_id,
+            "device": self.device,
+        }
+        try:
+            # Transformers may otherwise contact the Hub for optional metadata
+            # such as additional_chat_templates even when every model file is
+            # already cached.  Prefer the complete local snapshot so temporary
+            # Wi-Fi or DNS failures do not delay startup.
+            self._classifier = pipeline(
+                **pipeline_options,
+                local_files_only=True,
+            )
+            print(f"Loaded cached SigLIP files for {model_id}.")
+        except OSError as local_error:
+            print(
+                "Cached SigLIP snapshot is incomplete; downloading the "
+                f"missing files for {model_id}."
+            )
+            try:
+                self._classifier = pipeline(**pipeline_options)
+            except Exception as online_error:
+                raise RuntimeError(
+                    "SigLIP could not load from the local cache or Hugging "
+                    "Face Hub. Connect to the internet once to finish "
+                    f"downloading {model_id}. Local error: {local_error}"
+                ) from online_error
         model_ready = time.perf_counter()
         from PIL import Image
 
