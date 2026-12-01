@@ -94,15 +94,17 @@ class GeminiShelfClient:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model_name: str = "gemini-2.5-flash",
-        fallback_model: str = "gemini-1.5-flash",
+        model_name: str = "gemini-flash-lite-latest",
+        fallback_model: str = "gemini-flash-latest",
     ):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
         self.model_name = model_name
         self.fallback_model = fallback_model
         self.client = None
-        self.conversation_history: List[Dict[str, Any]] = []
+        self.conversation_history: List[Dict[str, str]] = []
         self.last_inspection: Optional[ShelfInspectionResult] = None
+        self.last_image_bytes: Optional[bytes] = None
+        self.last_image_mime_type: str = "image/jpeg"
 
         if self.api_key and HAS_GENAI_SDK:
             try:
@@ -132,19 +134,52 @@ class GeminiShelfClient:
         if not clean_q:
             return "Please ask a question about the items on the shelf."
 
-        # If live API is configured, invoke chat with context
+        # If live API is configured, invoke chat with visual + product + history context
         if self.client and self.api_key and self.last_inspection and not self.last_inspection.is_simulated:
             try:
-                prompt = (
-                    f"The user asks: '{clean_q}'.\n"
-                    f"Respond concisely in 1-2 friendly sentences suitable for text-to-speech, "
-                    f"answering their question based on the visible shelf products."
+                contents: List[Any] = []
+                if self.last_image_bytes is not None:
+                    contents.append(
+                        types.Part.from_bytes(
+                            data=self.last_image_bytes,
+                            mime_type=self.last_image_mime_type,
+                        )
+                    )
+
+                product_lines = [
+                    f"- {p.product_id}: {p.name} ({p.brand}, {p.category}), "
+                    f"{p.side} side, {p.shelf_level} shelf, features={p.key_features}, "
+                    f"suitable_for={p.suitable_for}, container={p.container_description}"
+                    for p in self.last_inspection.products
+                ]
+                context_block = (
+                    f"Initial shelf summary: {self.last_inspection.spoken_summary}\n"
+                    f"Detected products:\n" + "\n".join(product_lines)
                 )
+
+                history_lines = [
+                    f"{turn['role'].capitalize()}: {turn['text']}"
+                    for turn in self.conversation_history[-8:]
+                ]
+                history_block = ("\nConversation so far:\n" + "\n".join(history_lines)) if history_lines else ""
+
+                prompt = (
+                    f"{context_block}{history_block}\n\n"
+                    f"User question: '{clean_q}'.\n"
+                    f"Respond concisely in 1-2 friendly sentences suitable for text-to-speech, "
+                    f"answering their question based on the visible shelf image and detected products."
+                )
+                contents.append(prompt)
+
                 response = self.client.models.generate_content(
                     model=self.model_name,
-                    contents=[prompt],
+                    contents=contents,
                 )
-                return response.text.strip()
+                answer = (response.text or "").strip()
+                if answer:
+                    self.conversation_history.append({"role": "user", "text": clean_q})
+                    self.conversation_history.append({"role": "assistant", "text": answer})
+                    return answer
             except Exception as e:
                 print(f"[!] Live Q&A call failed: {e}")
 
@@ -159,6 +194,10 @@ class GeminiShelfClient:
         mime_type = "image/jpeg"
         if image_path.suffix.lower() == ".png":
             mime_type = "image/png"
+
+        self.last_image_bytes = image_bytes
+        self.last_image_mime_type = mime_type
+        self.conversation_history = []
 
         # Construct image part
         image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
