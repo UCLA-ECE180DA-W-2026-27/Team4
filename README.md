@@ -10,6 +10,75 @@
 - `tools/shelf_qa_tool.py` — Interactive shelf exploration & Q&A assistant (camera snapshot, VLM analysis, Q&A dialogue, target locking).
 - `docs/STORE_MAPPING_GUIDE.md` — Complete field guide on how to survey and create a CVS store map.
 
+## Windows camera demo with local Qwen
+
+The Windows launcher uses the existing Ollama installation and model files in
+`E:\ShoppingVision`. From PowerShell in the project directory, install the
+camera and speech dependencies into the project environment once:
+
+```powershell
+py -m venv .venv  # only if .venv does not exist
+.\.venv\Scripts\python.exe -m pip install opencv-contrib-python mediapipe pywin32
+```
+
+Run the demo with the laptop webcam:
+
+```powershell
+& ".\hand_object_detection\Start Camera Demo.cmd"
+```
+
+You can also double-click the launcher. The demo scans one frame and draws
+numbered boxes around up to six items it can identify. Press a number in the
+camera window to select that item and switch to live hand guidance. Press S to
+scan again or `--object "item name"` on the command line to skip the inventory.
+Start with the built-in webcam (index 0), or pass `--camera 1` for another camera. The launcher
+defaults to a user-facing, mirrored preview. Use `--camera-facing away` for a
+camera pointed away from you toward the item. Press Q or Esc in the camera window
+to exit before starting the other model.
+
+The launcher defaults to **4B** for shelf inventory, where a brand, variant, or
+size can matter. Add `--qwen 2b` for everyday objects. For a specific shelf
+product, try `--object "CeraVe AM SPF 30 facial lotion"`
+with the label facing the camera. The 4B mode sends a higher-resolution image
+and asks the model to verify the requested package details. Both modes skip
+ambiguous matches and require two overlapping boxes before guiding to a
+selected target.
+Hold the camera and item steady while Qwen processes the snapshots. MediaPipe
+continues drawing the hand landmarks during inference. Only boxes from the
+last 2.5 seconds can drive guidance.
+
+Qwen guidance treats the red palm center as aligned anywhere in the box or
+within a 10% margin on each side. Once aligned, the margin grows to 15% to
+reduce flicker near the edge. Windows speech says “Centered” once and pauses
+movement cues while the hand stays in range. After one second of alignment,
+it prompts you to confirm. Press Enter in the camera window once you are
+holding the selected item, even if your hand covers it. Confirmation ends
+guidance for that item. Press S to start another scan. Outside the box, the
+demo gives one direction at a time and repeats an unchanged cue every three seconds.
+
+### Switching to the team's camera
+
+Keep using the laptop camera for now. When the USB camera is available, close
+the demo, plug it directly into the laptop, and start the demo with its camera
+index. If both are connected, try index 1 first. Windows camera order can vary.
+
+```powershell
+& ".\hand_object_detection\Start Camera Demo.cmd" --camera 1 --camera-facing away
+```
+
+Use `--camera-facing user` if you place the external camera facing you during
+testing. The presentation's wearable setup places the camera on the Pi and
+sends its feed over a wired network connection to the laptop. Once the Pi is
+serving an OpenCV-readable stream, point the laptop launcher at the stream's
+actual URL. For example, an MJPEG feed could be opened as follows:
+
+```powershell
+& ".\hand_object_detection\Start Camera Demo.cmd" --camera-stream "http://192.168.1.50:8080/stream" --camera-facing away
+```
+
+The laptop still runs Qwen, MediaPipe, and speech in both setups. The Pi stream
+URL above is an example and must match the streamer running on the Pi.
+
 ## CVS Store Mapping & Navigation
 
 ### 1. Validate Store Map
