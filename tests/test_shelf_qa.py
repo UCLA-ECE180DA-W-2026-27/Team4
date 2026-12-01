@@ -74,6 +74,30 @@ class TestShelfQA(unittest.TestCase):
         # Clean up
         test_out.unlink(missing_ok=True)
 
+    def test_live_qa_includes_image_context_and_history(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        client = GeminiShelfClient(api_key="dummy-key")
+        client.client = MagicMock()
+        client.last_image_bytes = b"fake-jpeg-bytes"
+        client.last_image_mime_type = "image/jpeg"
+        client.last_inspection = ShelfAnalyzer().inspect_shelf(self.image_path)
+        client.last_inspection.is_simulated = False
+
+        client.client.models.generate_content.return_value = SimpleNamespace(
+            text="The CeraVe tub is on the left."
+        )
+
+        ans = client.ask_question("Where is the CeraVe?")
+        self.assertEqual(ans, "The CeraVe tub is on the left.")
+
+        call_kwargs = client.client.models.generate_content.call_args.kwargs
+        contents = call_kwargs["contents"]
+        self.assertEqual(len(contents), 2)  # [image_part, prompt]
+        self.assertIn("CeraVe Moisturizing Cream", contents[1])
+        self.assertEqual(len(client.conversation_history), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
