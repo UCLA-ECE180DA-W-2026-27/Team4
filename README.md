@@ -63,12 +63,10 @@ This automatically captures a snapshot, announces the spoken shelf summary, allo
 
 ## Hand and Object Guidance
 
-The computer uses Qwen 4B to locate the requested object, SigLIP to verify its
-category, and optional PaddleOCR to verify exact branded products. The Pi uses
-MediaPipe to track the palm and provides visual and spoken guidance through
-`pyttsx3`. A confirmed object box is retained while the user reaches for it;
-CSRT tracks it until the first hand occlusion, then nearby visual anchors take
-over permanently for that target. Object detection restarts after the hand
+The computer uses Gemini 3.5 Flash-Lite with the validated hard-negative prompt
+to locate an exact product. The Pi uses MediaPipe to track the palm and provides
+visual and spoken guidance through `pyttsx3`. A confirmed object box is retained
+while the user reaches for it, and object detection restarts after the hand
 leaves the frame.
 
 ### Setup
@@ -78,29 +76,19 @@ Create the environment and install the common dependencies:
 ```bash
 conda create --name tetris python=3.11 -y
 conda activate tetris
-python -m pip install opencv-python mediapipe numpy pyttsx3
+python -m pip install opencv-python mediapipe numpy pyttsx3 google-genai
 ```
 
-On an Apple Silicon Mac, install the MLX Qwen, SigLIP, and optional PaddleOCR
-dependencies:
+Set the Gemini API key in every terminal that runs detection:
 
 ```bash
-python -m pip install --upgrade mlx-vlm torch torchvision transformers pillow
-python -m pip install paddlepaddle "paddleocr[all]"
+read -s "GEMINI_API_KEY?Paste Gemini API key: "
+echo
+export GEMINI_API_KEY
 ```
 
-On Windows, first install the CUDA-enabled PyTorch build recommended at
-<https://pytorch.org/get-started/locally/>, then run:
-
-```powershell
-cd hand_object_detection
-python -m pip install -r requirements-windows.txt
-python -c "import torch; print('CUDA available:', torch.cuda.is_available())"
-```
-
-The Mac uses the 4-bit MLX Qwen model. Windows uses the official Qwen model
-with PyTorch, CUDA, and 4-bit quantization. Models download automatically on
-the first run and are reused from the local cache.
+Qwen, SigLIP, PaddleOCR, and YOLOE remain available as legacy experimental
+backends but are not used by the default architecture.
 
 For speech on the Pi, install the Linux speech backend once:
 
@@ -124,8 +112,8 @@ python hand_orientation.py \
   --speak-guidance
 ```
 
-Use `--camera 1`, `--camera 2`, and so on to select another camera. Add
-`--ocr-verify` only when finding an exact branded product with visible text.
+Use `--camera 1`, `--camera 2`, and so on to select another camera. Gemini uses
+the hard-negative exact-product prompt for every request.
 
 ### Run with the Pi Camera and Computer Detection
 
@@ -140,12 +128,6 @@ conda activate tetris
 bash start_pi_hand_guidance.sh "cereal"
 ```
 
-For an exact branded product, enable OCR:
-
-```bash
-bash start_pi_hand_guidance.sh "Campbell's soup" --ocr
-```
-
 The launcher defaults to computer USB IP `10.12.194.2`, Pi address
 `piuser@10.12.194.1`, and camera index `0`. Override `MAC_USB_IP`,
 `PI_SSH_HOST`, or the Python-path variables in the environment if needed.
@@ -154,12 +136,11 @@ The computer debug window shows the Pi camera feed, hand landmarks, object
 box, guidance, and end-to-end detection latency. Press `q` in the window or
 Ctrl-C in the terminal to stop.
 
-If Qwen and its verifier take longer than two seconds, the system reports
-“Detection may take longer” without changing the model or resolution. A
-SigLIP rejection triggers a scan of the next camera frame. If hand tracking is
-lost after an object has been detected, the last box is retained and guidance
-pauses. “Hand not detected” is spoken only after the hand has remained absent
-for three seconds and repeats no more than once every five seconds.
+If detection takes longer than two seconds, the system reports “Detection may
+take longer” without changing behavior. If hand tracking is lost after an
+object has been detected, the last box is retained and guidance pauses. “Hand
+not detected” is spoken only after the hand has remained absent for three
+seconds and repeats no more than once every five seconds.
 
 ### Stereo Depth Experiment
 

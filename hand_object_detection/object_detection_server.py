@@ -1,4 +1,4 @@
-"""Serve Qwen + SigLIP and optional OCR detections to Pi hand guidance.
+"""Serve Gemini hard-negative detections to Pi hand guidance.
 
 The Raspberry Pi keeps ownership of the USB camera. It sends a resized JPEG
 over the private USB-network connection, and this Mac server returns a
@@ -21,18 +21,11 @@ import cv2
 import numpy as np
 
 from hand_orientation import (
-    DEFAULT_QWEN_BACKEND,
-    DEFAULT_QWEN_DEVICE,
-    DEFAULT_QWEN_DTYPE,
-    DEFAULT_QWEN_MAX_NEW_TOKENS,
-    DEFAULT_QWEN_MODEL,
-    DEFAULT_QWEN_QUANTIZATION,
-    DEFAULT_QWEN_SLOW_SECONDS,
-    DEFAULT_QWEN_UPLOAD_WIDTH,
-    DEFAULT_OCR_FUZZY_THRESHOLD,
-    DEFAULT_OCR_MIN_CONFIDENCE,
-    DEFAULT_SIGLIP_MODEL,
-    QwenSiglipObjectDetector,
+    DEFAULT_DETECTION_SLOW_SECONDS,
+    DEFAULT_GEMINI_JPEG_QUALITY,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_UPLOAD_WIDTH,
+    GeminiHardNegativeObjectDetector,
 )
 
 
@@ -42,16 +35,14 @@ MAX_JPEG_BYTES = 10 * 1024 * 1024
 class ObjectDetectionHTTPServer(ThreadingHTTPServer):
     """Serve detection and debug-preview requests on the private USB link."""
 
-    # Let in-flight Qwen/SigLIP requests finish during shutdown.  Killing a
-    # daemon request thread while PyTorch is using a multiprocessing semaphore
-    # can make Python's resource tracker report a leaked semaphore at exit.
+    # Let an in-flight Gemini request finish during orderly shutdown.
     daemon_threads = False
     block_on_close = True
 
     def __init__(
         self,
         address: tuple[str, int],
-        detector: QwenSiglipObjectDetector,
+        detector: GeminiHardNegativeObjectDetector,
         target_name: str,
     ) -> None:
         super().__init__(address, ObjectDetectionRequestHandler)
@@ -96,9 +87,9 @@ class ObjectDetectionRequestHandler(BaseHTTPRequestHandler):
             {
                 "status": "ready",
                 "target": self.server.target_name,
-                "qwen_backend": self.server.detector.backend,
-                "qwen_model": self.server.detector.model_id,
-                "ocr_verification": self.server.detector.ocr_enabled,
+                "detector": self.server.detector.backend,
+                "model": self.server.detector.model_id,
+                "prompt_variant": self.server.detector.prompt_variant,
             },
         )
 
@@ -180,7 +171,7 @@ class ObjectDetectionRequestHandler(BaseHTTPRequestHandler):
                 "reason": detection_reason,
                 "message": (
                     "Detection may take longer."
-                    if latency_seconds > DEFAULT_QWEN_SLOW_SECONDS
+                    if latency_seconds > DEFAULT_DETECTION_SLOW_SECONDS
                     else None
                 ),
             }
@@ -227,7 +218,7 @@ class ObjectDetectionRequestHandler(BaseHTTPRequestHandler):
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Run Qwen + SigLIP and optional PaddleOCR on the computer "
+            "Run Gemini hard-negative exact-product detection on the computer "
             "and serve boxes to the Pi."
         )
     )
@@ -248,60 +239,16 @@ def parse_args() -> argparse.Namespace:
         default=8000,
         help="TCP port used by the Pi (default: 8000)",
     )
+    parser.add_argument("--gemini-model", default=DEFAULT_GEMINI_MODEL)
     parser.add_argument(
-        "--qwen-backend",
-        choices=("auto", "mlx", "transformers"),
-        default=DEFAULT_QWEN_BACKEND,
-        help=(
-            "Qwen runtime: auto selects MLX on Apple Silicon and Transformers "
-            "on Windows/Linux"
-        ),
-    )
-    parser.add_argument("--qwen-model", default=DEFAULT_QWEN_MODEL)
-    parser.add_argument(
-        "--qwen-device",
-        choices=("auto", "cuda", "mps", "cpu"),
-        default=DEFAULT_QWEN_DEVICE,
-    )
-    parser.add_argument(
-        "--qwen-dtype",
-        choices=("auto", "bfloat16", "float16", "float32"),
-        default=DEFAULT_QWEN_DTYPE,
-    )
-    parser.add_argument(
-        "--qwen-quantization",
-        choices=("auto", "4bit", "none"),
-        default=DEFAULT_QWEN_QUANTIZATION,
-    )
-    parser.add_argument(
-        "--qwen-upload-width",
+        "--gemini-upload-width",
         type=int,
-        default=DEFAULT_QWEN_UPLOAD_WIDTH,
+        default=DEFAULT_GEMINI_UPLOAD_WIDTH,
     )
     parser.add_argument(
-        "--qwen-max-new-tokens",
+        "--gemini-jpeg-quality",
         type=int,
-        default=DEFAULT_QWEN_MAX_NEW_TOKENS,
-    )
-    parser.add_argument("--siglip-model", default=DEFAULT_SIGLIP_MODEL)
-    parser.add_argument("--siglip-min-margin", type=float, default=0.0)
-    parser.add_argument(
-        "--ocr-verify",
-        action="store_true",
-        help=(
-            "Use PaddleOCR instead of SigLIP to verify an exact branded "
-            "product"
-        ),
-    )
-    parser.add_argument(
-        "--ocr-fuzzy-threshold",
-        type=float,
-        default=DEFAULT_OCR_FUZZY_THRESHOLD,
-    )
-    parser.add_argument(
-        "--ocr-min-confidence",
-        type=float,
-        default=DEFAULT_OCR_MIN_CONFIDENCE,
+        default=DEFAULT_GEMINI_JPEG_QUALITY,
     )
     parser.add_argument(
         "--no-preview",
@@ -320,16 +267,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--host must identify the USB interface used by the Pi")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    if args.qwen_upload_width <= 0:
-        parser.error("--qwen-upload-width must be greater than zero")
-    if args.qwen_max_new_tokens <= 0:
-        parser.error("--qwen-max-new-tokens must be greater than zero")
-    if args.siglip_min_margin < 0.0:
-        parser.error("--siglip-min-margin cannot be negative")
-    if not 0.0 <= args.ocr_fuzzy_threshold <= 1.0:
-        parser.error("--ocr-fuzzy-threshold must be between 0 and 1")
-    if not 0.0 <= args.ocr_min_confidence <= 1.0:
-        parser.error("--ocr-min-confidence must be between 0 and 1")
+    if args.gemini_upload_width <= 0:
+        parser.error("--gemini-upload-width must be greater than zero")
+    if not 1 <= args.gemini_jpeg_quality <= 100:
+        parser.error("--gemini-jpeg-quality must be between 1 and 100")
     return args
 
 
@@ -347,20 +288,11 @@ def main() -> None:
 
     previous_sigterm_handler = signal.signal(signal.SIGTERM, request_shutdown)
 
-    detector = QwenSiglipObjectDetector(
+    detector = GeminiHardNegativeObjectDetector(
         target_name=target_name,
-        model_id=args.qwen_model,
-        upload_width=args.qwen_upload_width,
-        max_new_tokens=args.qwen_max_new_tokens,
-        siglip_model_id=args.siglip_model,
-        siglip_min_margin=args.siglip_min_margin,
-        ocr_verify=args.ocr_verify,
-        ocr_fuzzy_threshold=args.ocr_fuzzy_threshold,
-        ocr_min_confidence=args.ocr_min_confidence,
-        backend=args.qwen_backend,
-        device=args.qwen_device,
-        dtype_name=args.qwen_dtype,
-        quantization=args.qwen_quantization,
+        model_id=args.gemini_model,
+        upload_width=args.gemini_upload_width,
+        jpeg_quality=args.gemini_jpeg_quality,
     )
     server = ObjectDetectionHTTPServer(
         (args.host, args.port),
@@ -368,13 +300,8 @@ def main() -> None:
         target_name,
     )
     print(f"Computer detector ready for target: {target_name}")
-    print(
-        f"Qwen backend: {detector.backend}; model: {detector.model_id}"
-    )
-    print(
-        "Verification pipeline: "
-        f"Qwen + {'PaddleOCR' if args.ocr_verify else 'SigLIP'}"
-    )
+    print(f"Detector: {detector.backend}; model: {detector.model_id}")
+    print(f"Prompt variant: {detector.prompt_variant}")
     print(f"Health check: http://{args.host}:{args.port}/health")
     print(f"Pi endpoint: http://{args.host}:{args.port}/detect")
     print(f"Debug preview: http://{args.host}:{args.port}/preview")

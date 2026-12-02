@@ -4,6 +4,7 @@
 
 accelerate
 bitsandbytes
+google-genai
 mediapipe
 numpy
 opencv-python

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 
-# Start computer object detection, wait for it to become ready, and then start
-# Raspberry Pi hand guidance over SSH. Run this script on the Mac.
+# Start Gemini detection, wait for it to become ready, and then start Raspberry
+# Pi hand guidance over SSH. Run this script on the Mac.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_NAME="${1:-cereal}"
-OCR_OPTION="${2:-}"
+LEGACY_OPTION="${2:-}"
 MAC_USB_IP="${MAC_USB_IP:-10.12.194.2}"
 PI_SSH_HOST="${PI_SSH_HOST:-piuser@10.12.194.1}"
 MAC_PYTHON="${MAC_PYTHON:-/opt/anaconda3/envs/tetris/bin/python}"
@@ -15,16 +15,14 @@ PI_PYTHON="${PI_PYTHON:-/home/piuser/yes/envs/tetris/bin/python}"
 SERVER_PORT="${SERVER_PORT:-8000}"
 SERVER_PID=""
 
-case "$OCR_OPTION" in
+case "$LEGACY_OPTION" in
     "")
-        USE_OCR=0
         ;;
     --ocr)
-        USE_OCR=1
+        echo "Note: --ocr is no longer needed; Gemini uses the hard-negative exact-product prompt."
         ;;
     *)
         echo "Usage: $0 \"OBJECT\" [--ocr]" >&2
-        echo "Use --ocr only for an exact branded product with visible text." >&2
         exit 2
         ;;
 esac
@@ -43,6 +41,12 @@ if [[ ! -x "$MAC_PYTHON" ]]; then
     exit 1
 fi
 
+if [[ -z "${GEMINI_API_KEY:-}" ]]; then
+    echo "GEMINI_API_KEY is not set in this terminal." >&2
+    echo "Export it before starting Pi hand guidance." >&2
+    exit 1
+fi
+
 echo "Starting computer detector for: $TARGET_NAME"
 SERVER_ARGS=(
     "$SCRIPT_DIR/object_detection_server.py"
@@ -50,12 +54,7 @@ SERVER_ARGS=(
     --port "$SERVER_PORT"
     --object "$TARGET_NAME"
 )
-if [[ "$USE_OCR" -eq 1 ]]; then
-    SERVER_ARGS+=(--ocr-verify)
-    echo "PaddleOCR verification enabled for this branded product."
-else
-    echo "PaddleOCR verification disabled (generic-object mode)."
-fi
+echo "Gemini hard-negative exact-product verification enabled."
 "$MAC_PYTHON" "${SERVER_ARGS[@]}" &
 SERVER_PID=$!
 

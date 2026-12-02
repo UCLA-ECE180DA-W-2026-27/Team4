@@ -7,13 +7,12 @@ Coordinate convention follows OpenCV's camera frame:
 * +Y: camera-up
 * +Z: forward from the camera into the scene
 
-MediaPipe tracks the palm. By default, local Qwen 4B grounds a generic object
-from a text prompt and SigLIP verifies the proposed crop. With ``--ocr-verify``,
-PaddleOCR replaces SigLIP for branded-product verification. The first verified
-product remains the immutable target until the hand leaves the camera frame.
+MediaPipe tracks the palm. By default, Gemini 3.5 Flash-Lite locates an exact
+product using the validated hard-negative prompt. The first verified product
+remains the immutable target until the hand leaves the camera frame.
 CSRT follows a newly detected target only until its first hand occlusion; nearby
-shelf features then become the sole tracker for that target. A fresh Qwen
-detection starts a new CSRT-then-anchor cycle. YOLOE-26 remains an optional
+shelf features then become the sole tracker for that target. A fresh object
+detection starts a new CSRT-then-anchor cycle. Qwen and YOLOE-26 remain optional
 fallback. In remote mode, the Pi retains the camera feed for hand tracking while
 sending JPEG frames to a computer that returns a normalized object box. The
 Logitech C270 is a monocular RGB camera, not a depth camera, so both positions
@@ -25,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import platform
 import queue
 import threading
@@ -112,7 +112,10 @@ DEFAULT_QWEN_DTYPE = "auto"
 DEFAULT_QWEN_QUANTIZATION = "auto"
 DEFAULT_QWEN_UPLOAD_WIDTH = 864
 DEFAULT_QWEN_MAX_NEW_TOKENS = 64
-DEFAULT_QWEN_SLOW_SECONDS = 2.0
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_UPLOAD_WIDTH = 1280
+DEFAULT_GEMINI_JPEG_QUALITY = 92
+DEFAULT_DETECTION_SLOW_SECONDS = 2.0
 DEFAULT_OBJECT_TRACKER = "csrt"
 DEFAULT_STEREO_CALIBRATION_PATH = Path(__file__).resolve().with_name(
     "stereo_calibration.npz"
@@ -140,8 +143,8 @@ TRACKING_LOSS_REDETECT_FRAMES = 10
 DEFAULT_SIGLIP_MODEL = "google/siglip2-base-patch16-224"
 DEFAULT_OCR_FUZZY_THRESHOLD = 0.74
 DEFAULT_OCR_MIN_CONFIDENCE = 0.25
-DEFAULT_REMOTE_UPLOAD_WIDTH = 960
-DEFAULT_REMOTE_JPEG_QUALITY = 85
+DEFAULT_REMOTE_UPLOAD_WIDTH = DEFAULT_GEMINI_UPLOAD_WIDTH
+DEFAULT_REMOTE_JPEG_QUALITY = DEFAULT_GEMINI_JPEG_QUALITY
 DEFAULT_REMOTE_TIMEOUT_SECONDS = 15.0
 DEFAULT_REMOTE_PREVIEW_WIDTH = 960
 DEFAULT_REMOTE_PREVIEW_JPEG_QUALITY = 70
@@ -708,7 +711,7 @@ class StereoBoxResizer:
 
 
 class OpenCvObjectTracker:
-    """Track one immutable Qwen-selected target between camera frames."""
+    """Track one immutable detector-selected target between camera frames."""
 
     _FACTORY_NAMES = {
         "csrt": "TrackerCSRT_create",
@@ -1771,6 +1774,163 @@ class YoloE26ObjectDetector:
         )
 
 
+class GeminiHardNegativeObjectDetector:
+    """Locate one exact product with Gemini's validated hard-negative prompt."""
+
+    def __init__(
+        self,
+        target_name: str,
+        model_id: str,
+        upload_width: int,
+        jpeg_quality: int,
+    ) -> None:
+        try:
+            from google import genai
+            from google.genai import types
+            from gemini_prompt_variants import build_prompt
+        except ImportError as error:
+            raise RuntimeError(
+                "Gemini object detection requires google-genai. Install it "
+                "with `python -m pip install google-genai`."
+            ) from error
+
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "GEMINI_API_KEY is not set in this terminal. Export the key "
+                "before starting hand guidance."
+            )
+
+        self.target_name = target_name
+        self.model_id = model_id
+        self.backend = "gemini-api"
+        self.prompt_variant = "hard_negative"
+        self.upload_width = upload_width
+        self.jpeg_quality = jpeg_quality
+        self.last_result_reason: str | None = None
+        self.last_api_latency_seconds: float | None = None
+        self._types = types
+        self._prompt = build_prompt(self.prompt_variant, target_name)
+        self._response_schema = types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "box_2d": types.Schema(
+                    type=types.Type.ARRAY,
+                    items=types.Schema(type=types.Type.INTEGER),
+                    min_items=0,
+                    max_items=4,
+                )
+            },
+            required=["box_2d"],
+        )
+        # Reuse one client for the full session so each request does not pay
+        # connection and client initialization overhead.
+        self._client = genai.Client(api_key=api_key)
+        print(
+            f"Gemini detector ready: {model_id}; prompt={self.prompt_variant}; "
+            f"upload width={upload_width}px; JPEG quality={jpeg_quality}."
+        )
+
+    @staticmethod
+    def _parse_normalized_box(response_text: str) -> list[int]:
+        """Parse Gemini's normalized [y1, x1, y2, x2] response."""
+        text = response_text.strip()
+        if text.startswith("```"):
+            text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        payload = json.loads(text)
+        if not isinstance(payload, dict):
+            raise ValueError("Gemini response must be one JSON object")
+        box = payload.get("box_2d")
+        if box in (None, []):
+            return []
+        if not isinstance(box, list) or len(box) != 4:
+            raise ValueError(
+                "Gemini box_2d must be empty or contain four coordinates"
+            )
+        try:
+            coordinates = [
+                max(0, min(1000, round(float(value)))) for value in box
+            ]
+        except (TypeError, ValueError) as error:
+            raise ValueError("Gemini returned non-numeric box coordinates") from error
+        if (
+            coordinates[2] <= coordinates[0]
+            or coordinates[3] <= coordinates[1]
+        ):
+            raise ValueError(f"Gemini returned invalid box ordering: {coordinates}")
+        return coordinates
+
+    def detect(self, frame: np.ndarray) -> ObjectDetection | None:
+        """Upload one frame and return the first exact hard-negative match."""
+        self.last_result_reason = None
+        self.last_api_latency_seconds = None
+        frame_height, frame_width = frame.shape[:2]
+        upload_frame = frame
+        if frame_width > self.upload_width:
+            upload_height = max(
+                1,
+                int(round(frame_height * self.upload_width / frame_width)),
+            )
+            upload_frame = cv2.resize(
+                frame,
+                (self.upload_width, upload_height),
+                interpolation=cv2.INTER_AREA,
+            )
+        encoded_ok, encoded_frame = cv2.imencode(
+            ".jpg",
+            upload_frame,
+            [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality],
+        )
+        if not encoded_ok:
+            raise RuntimeError("Could not encode the camera frame for Gemini")
+
+        image_part = self._types.Part.from_bytes(
+            data=encoded_frame.tobytes(),
+            mime_type="image/jpeg",
+        )
+        started_at = time.perf_counter()
+        response = self._client.models.generate_content(
+            model=self.model_id,
+            contents=[image_part, self._prompt],
+            config=self._types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=self._response_schema,
+                temperature=0,
+                max_output_tokens=64,
+            ),
+        )
+        self.last_api_latency_seconds = time.perf_counter() - started_at
+        normalized_box = self._parse_normalized_box(response.text or "")
+        if not normalized_box:
+            self.last_result_reason = "gemini_no_match"
+            return None
+
+        top_normalized, left_normalized, bottom_normalized, right_normalized = (
+            normalized_box
+        )
+        left = max(
+            0,
+            min(round(left_normalized * frame_width / 1000), frame_width - 1),
+        )
+        top = max(
+            0,
+            min(round(top_normalized * frame_height / 1000), frame_height - 1),
+        )
+        right = max(
+            left + 1,
+            min(round(right_normalized * frame_width / 1000), frame_width),
+        )
+        bottom = max(
+            top + 1,
+            min(round(bottom_normalized * frame_height / 1000), frame_height),
+        )
+        self.last_result_reason = "detected"
+        return ObjectDetection(
+            box=(left, top, right - left, bottom - top),
+            confidence=None,
+        )
+
+
 class QwenSiglipObjectDetector:
     """Ground with Qwen, then verify with either SigLIP or PaddleOCR."""
 
@@ -2710,14 +2870,14 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Use the calibrated Anker-main/Logitech-right pair to measure "
-            "Qwen bounding boxes"
+            "detected-object bounding boxes"
         ),
     )
     parser.add_argument(
         "--stereo-freeze-box",
         action="store_true",
         help=(
-            "Stereo resize test: freeze the first Qwen box center, disable "
+            "Stereo resize test: freeze the first detected box center, disable "
             "CSRT and anchors, and let stereo change only its size"
         ),
     )
@@ -2760,7 +2920,7 @@ def parse_args() -> argparse.Namespace:
         "--monocular-depth",
         action="store_true",
         help=(
-            "Freeze the first Qwen box center and resize it using single-camera "
+            "Freeze the first detected box center and resize it using single-camera "
             "Depth Anything V2 estimates; CSRT and anchors are disabled"
         ),
     )
@@ -2780,7 +2940,7 @@ def parse_args() -> argparse.Namespace:
         choices=("off", "monocular", "ultrasonic", "fused"),
         default="off",
         help=(
-            "One-shot metric depth for the original Qwen target frame; "
+            "One-shot metric depth for the original target frame; "
             "choose monocular, ultrasonic, or fused (default: off)"
         ),
     )
@@ -2895,11 +3055,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--object-detector",
-        choices=("qwen-siglip", "remote", "yoloe"),
-        default="qwen-siglip",
+        choices=("gemini", "remote", "qwen-siglip", "yoloe"),
+        default="gemini",
         help=(
-            "Object detector: local Qwen 4B plus SigLIP on macOS/Windows "
-            "(default), remote computer detection, or YOLOE-26"
+            "Object detector: Gemini hard-negative exact-product detection "
+            "(default), remote computer detection, legacy local Qwen plus "
+            "verifier, or YOLOE-26"
         ),
     )
     parser.add_argument(
@@ -2952,6 +3113,26 @@ def parse_args() -> argparse.Namespace:
             "OpenCV tracker used after the first verified detection; CSRT is "
             "the default and KCF is a faster alternative"
         ),
+    )
+    parser.add_argument(
+        "--gemini-model",
+        default=DEFAULT_GEMINI_MODEL,
+        help=(
+            "Gemini model used for hard-negative exact-product detection "
+            f"(default: {DEFAULT_GEMINI_MODEL})"
+        ),
+    )
+    parser.add_argument(
+        "--gemini-upload-width",
+        type=int,
+        default=DEFAULT_GEMINI_UPLOAD_WIDTH,
+        help="Maximum image width sent to Gemini (default: 1280)",
+    )
+    parser.add_argument(
+        "--gemini-jpeg-quality",
+        type=int,
+        default=DEFAULT_GEMINI_JPEG_QUALITY,
+        help="JPEG quality sent to Gemini from 1 to 100 (default: 92)",
     )
     parser.add_argument(
         "--qwen-backend",
@@ -3040,13 +3221,13 @@ def parse_args() -> argparse.Namespace:
         "--remote-upload-width",
         type=int,
         default=DEFAULT_REMOTE_UPLOAD_WIDTH,
-        help="JPEG width sent to the computer (default: 960)",
+        help="JPEG width sent to the computer (default: 1280)",
     )
     parser.add_argument(
         "--remote-jpeg-quality",
         type=int,
         default=DEFAULT_REMOTE_JPEG_QUALITY,
-        help="JPEG quality sent to the computer from 1 to 100 (default: 85)",
+        help="JPEG quality sent to the computer from 1 to 100 (default: 92)",
     )
     parser.add_argument(
         "--remote-timeout",
@@ -3170,6 +3351,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--object-input-size must be greater than zero")
     if args.object_every <= 0:
         parser.error("--object-every must be greater than zero")
+    if args.gemini_upload_width <= 0:
+        parser.error("--gemini-upload-width must be greater than zero")
+    if not 1 <= args.gemini_jpeg_quality <= 100:
+        parser.error("--gemini-jpeg-quality must be between 1 and 100")
     if args.qwen_upload_width <= 0:
         parser.error("--qwen-upload-width must be greater than zero")
     if args.qwen_max_new_tokens <= 0:
@@ -3277,14 +3462,27 @@ def main() -> None:
         args.object_width_cm,
     )
 
-    if args.object_detector == "qwen-siglip" and args.computer == "pi":
+    if args.object_detector in {"gemini", "qwen-siglip"} and args.computer == "pi":
         raise SystemExit(
-            "Local Qwen + SigLIP is not supported on this Raspberry Pi. Use "
-            "--object-detector remote to call the computer, or use YOLOE."
+            f"Local {args.object_detector} detection is not supported in the "
+            "Pi hand-guidance path. Use --object-detector remote to call the "
+            "computer, or use YOLOE."
         )
 
     try:
-        if args.object_detector == "qwen-siglip":
+        if args.object_detector == "gemini":
+            if args.ocr_verify:
+                print(
+                    "Note: --ocr-verify is ignored by Gemini; the validated "
+                    "hard-negative prompt already verifies exact label text."
+                )
+            object_detector = GeminiHardNegativeObjectDetector(
+                target_name=target_name,
+                model_id=args.gemini_model,
+                upload_width=args.gemini_upload_width,
+                jpeg_quality=args.gemini_jpeg_quality,
+            )
+        elif args.object_detector == "qwen-siglip":
             object_detector = QwenSiglipObjectDetector(
                 target_name=target_name,
                 model_id=args.qwen_model,
@@ -3476,7 +3674,7 @@ def main() -> None:
         )
         if args.stereo_freeze_box:
             print(
-                "Stereo resize test enabled: the first Qwen box center is "
+                "Stereo resize test enabled: the first detected box center is "
                 "frozen; CSRT and anchor tracking are disabled."
             )
     else:
@@ -3550,7 +3748,7 @@ def main() -> None:
         print("Object depth is measured from calibrated stereo disparity.")
     elif args.monocular_depth:
         print(
-            "Monocular resize test enabled: the first Qwen box center is "
+            "Monocular resize test enabled: the first detected box center is "
             "frozen; CSRT and anchors are disabled."
         )
     else:
@@ -3558,7 +3756,7 @@ def main() -> None:
     if initial_depth_provider is not None:
         print(
             f"One-shot {args.initial_depth} initial depth enabled; the estimate "
-            "uses the original Qwen target and does not redetect it."
+            "uses the original detected target and does not redetect it."
         )
         if args.initial_depth == "fused":
             print(
@@ -3923,12 +4121,12 @@ def main() -> None:
                 if confirmed_hand_exit and not args.no_redetect:
                     # A confirmed hand exit releases the immutable target. A
                     # sustained camera-pose failure can also release it below.
-                    # The next Qwen result creates a new reference frame,
+                    # The next detection creates a new reference frame,
                     # depth estimate, and pose lock.
                     print(
                         "Hand absence confirmed for "
                         f"{HAND_EXIT_CONFIRMATION_FRAMES} frames; releasing "
-                        "the locked target and scheduling a fresh Qwen "
+                        "the locked target and scheduling a fresh object "
                         "detection."
                     )
                     object_detection = None
@@ -3979,9 +4177,9 @@ def main() -> None:
                         monocular_depth_future.cancel()
                         monocular_depth_future = None
 
-                # Qwen takes roughly two seconds, so inference runs in a worker
+                # Network or local model inference runs in a worker
                 # while camera and hand tracking remain responsive. Once the
-                # object is locked, Qwen stays disabled until the hand leaves
+                # object is locked, detection stays disabled until the hand leaves
                 # the camera frame or pose tracking remains unavailable long
                 # enough to release the stale target.
                 object_detection_ran = False
@@ -4087,7 +4285,7 @@ def main() -> None:
                                 print(
                                     "Estimating one-shot metric depth from "
                                     f"{len(depth_frames)} stationary frame(s) "
-                                    "around the original Qwen capture; "
+                                    "around the original detection capture; "
                                     "required consensus="
                                     f"{minimum_depth_consensus_frames}."
                                 )
@@ -4123,7 +4321,7 @@ def main() -> None:
                                 object_tracker = None
                                 object_tracker_lost = False
                                 print(
-                                    "First Qwen box frozen while metric depth "
+                                    "First detected box frozen while metric depth "
                                     "and 3D target projection initialize."
                                 )
                             else:
@@ -4180,7 +4378,7 @@ def main() -> None:
                                 guidance_speaker is not None
                                 and not args.detect_once
                             ):
-                                # Dispatch the success event as soon as Qwen
+                                # Dispatch the success event as soon as detection
                                 # and its verifier return. Do not wait for box
                                 # calculations, drawing, or the rest of this
                                 # camera-frame update.
@@ -4392,7 +4590,7 @@ def main() -> None:
                                 "ONE-SHOT LATENCY BREAKDOWN:\n"
                                 "  1. Camera frame received -> detector start: "
                                 f"{before_detector_seconds:.3f}s\n"
-                                "  2. Qwen + verifier detector: "
+                                "  2. Object detector: "
                                 f"{detector_seconds:.3f}s\n"
                                 "  3. Detector finished -> "
                                 f"{one_shot_endpoint_label}: "
@@ -4817,7 +5015,7 @@ def main() -> None:
                         confidence=object_detection.confidence,
                     )
 
-                # Once initial depth has lifted the original Qwen box into the
+                # Once initial depth has lifted the original box into the
                 # pose world, reproject that same immutable 3D rectangle every
                 # frame. This is authoritative over legacy image trackers and
                 # remains usable while the product itself is hidden by the hand.
@@ -4952,7 +5150,7 @@ def main() -> None:
                                     "Camera tracking unavailable for "
                                     f"{TRACKING_LOSS_REDETECT_FRAMES} consecutive "
                                     "frames; releasing the stale target and "
-                                    "scheduling a fresh Qwen detection."
+                                    "scheduling a fresh object detection."
                                 )
                                 object_detection = None
                                 object_visible = False
@@ -5127,7 +5325,7 @@ def main() -> None:
                 )
                 detection_request_slow = (
                     detection_elapsed_seconds is not None
-                    and detection_elapsed_seconds >= DEFAULT_QWEN_SLOW_SECONDS
+                    and detection_elapsed_seconds >= DEFAULT_DETECTION_SLOW_SECONDS
                 )
                 if (
                     detection_request_slow
