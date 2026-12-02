@@ -130,268 +130,107 @@ python tools/shelf_qa_tool.py --camera 0
 ```
 This automatically captures a snapshot, announces the spoken shelf summary, allows conversational questions (*"Which is oil-free?"*, *"Tell me about CeraVe"*), locks onto your chosen target, and outputs the exact pixel bounding box and crosshairs in `data/shelf_detected.jpg`.
 
-## Hand and object guidance with Conda
+## Hand and Object Guidance
 
-Create and activate a Conda environment with Python 3.11:
+The computer uses Gemini 3.5 Flash-Lite with the validated hard-negative prompt
+to locate an exact product. The Pi uses MediaPipe to track the palm and provides
+visual and spoken guidance through `pyttsx3`. A confirmed object box is retained
+while the user reaches for it, and object detection restarts after the hand
+leaves the frame.
+
+### Setup
+
+Create the environment and install the common dependencies:
 
 ```bash
 conda create --name tetris python=3.11 -y
 conda activate tetris
+python -m pip install opencv-python mediapipe numpy pyttsx3 google-genai
 ```
 
-Install the required packages:
+Set the Gemini API key in every terminal that runs detection:
 
 ```bash
-python -m pip install opencv-python mediapipe numpy ultralytics
-python -m pip install --upgrade mlx-vlm torch torchvision transformers pillow
+read -s "GEMINI_API_KEY?Paste Gemini API key: "
+echo
+export GEMINI_API_KEY
 ```
 
-Run the bridged Qwen 4B + SigLIP detector and hand guidance on an Apple Silicon
-Mac. The first run downloads both models; later runs use the local cache:
+Qwen, SigLIP, PaddleOCR, and YOLOE remain available as legacy experimental
+backends but are not used by the default architecture.
+
+For speech on the Pi, install the Linux speech backend once:
+
+```bash
+sudo apt install espeak-ng libespeak1
+python -m pip install pyttsx3
+```
+
+### Run on the Mac
+
+Connect the product-facing webcam and run:
 
 ```bash
 cd hand_object_detection
+conda activate tetris
 python hand_orientation.py \
   --laptop \
-  --camera-facing away \
-  --object "soup can" \
-  --speak-guidance
-```
-
-Qwen searches until it confirms the first object box, and SigLIP verifies the
-category. Detection runs in the background so the camera and MediaPipe hand
-tracking remain responsive. The confirmed box is retained while the user
-reaches; object detection is re-armed only after the tracked hand disappears.
-
-Use `--camera 1`, `--camera 2`, and so on to select another camera. Object
-names containing spaces must be enclosed in quotes.
-
-The Qwen backend uses Apple MLX and cannot run on Raspberry Pi. To run the
-guidance loop on a Pi after installing compatible MediaPipe and Ultralytics
-dependencies, select the retained YOLOE fallback:
-
-```bash
-cd ~/180DATeam4/hand_object_detection
-python hand_orientation.py \
-  --pi \
-  --object-detector yoloe \
-  --camera-facing away \
-  --object "pasta box" \
-  --speak-guidance
-```
-
-### Split Pi hand guidance and computer object detection
-
-For the intended two-device architecture, connect the Logitech camera to the
-Pi. The Pi keeps each frame for MediaPipe hand tracking and sends a 960-pixel
-JPEG copy over the private USB-network link. The computer runs Qwen + SigLIP
-and optionally verifies branded-product text with Apple Vision OCR before
-returning a normalized bounding box. The Pi caches that box for guidance and
-requests another detection only after the hand disappears.
-
-Start the detector on the computer, using the computer's USB-interface IP:
-
-```bash
-cd /Users/jiali/180DATeam4/hand_object_detection
-conda activate tetris
-
-python object_detection_server.py \
-  --host 10.12.194.2 \
-  --object "cereal"
-```
-
-For an exact branded product, require the existing macOS Vision OCR verifier:
-
-```bash
-python object_detection_server.py \
-  --host 10.12.194.2 \
-  --object "Campbell's soup" \
-  --ocr-verify
-```
-
-OCR is intentionally optional: use it for targets with distinctive visible
-brand or product text, but leave it off for generic targets such as `cereal`
-or `reusable bottle`. If the Vision Python bridge is missing, install it in the
-Mac environment with `python -m pip install pyobjc-framework-Vision`.
-
-Then start hand guidance on the Pi with the same object name:
-
-```bash
-cd ~/180DATeam4/hand_object_detection
-conda activate tetris
-
-python hand_orientation.py \
-  --pi \
   --camera 0 \
   --camera-facing away \
-  --object-detector remote \
-  --remote-url http://10.12.194.2:8000/detect \
   --object "cereal" \
-  --speak-guidance \
-  --no-local-display
+  --speak-guidance
 ```
 
-Replace `10.12.194.2` if the computer has a different address on the USB
-interface. The computer opens a live debug window showing the Pi's annotated
-camera feed, hand landmarks, returned object box, and current guidance. Press
-`q` in that window to stop the computer server; stop the Pi process with
-Ctrl-C. Use `--no-preview` on the computer only when no debug window is needed.
+Use `--camera 1`, `--camera 2`, and so on to select another camera. Gemini uses
+the hard-negative exact-product prompt for every request.
 
-To start both processes from one Mac command instead, run:
+### Run with the Pi Camera and Computer Detection
+
+The intended two-device setup connects the webcam to the Pi. The Pi sends
+selected frames to the computer, the computer returns a verified object box,
+and the Pi performs hand tracking and guidance. On the Mac, start both sides
+with one command:
 
 ```bash
 cd /Users/jiali/180DATeam4/hand_object_detection
+conda activate tetris
 bash start_pi_hand_guidance.sh "cereal"
 ```
 
-Enable Apple Vision OCR from the combined launcher for a branded product:
+The launcher defaults to computer USB IP `10.12.194.2`, Pi address
+`piuser@10.12.194.1`, and camera index `0`. Override `MAC_USB_IP`,
+`PI_SSH_HOST`, or the Python-path variables in the environment if needed.
 
-```bash
-bash start_pi_hand_guidance.sh "Campbell's soup" --ocr
-```
+The computer debug window shows the Pi camera feed, hand landmarks, object
+box, guidance, and end-to-end detection latency. Press `q` in the window or
+Ctrl-C in the terminal to stop.
 
-The launcher starts the computer server, waits for the models to become ready,
-then starts the Pi process over SSH. It uses computer USB IP `10.12.194.2`, Pi
-address `piuser@10.12.194.1`, and the existing Pi Conda environment by default.
-Press Ctrl-C in the terminal to stop the combined run.
+If detection takes longer than two seconds, the system reports “Detection may
+take longer” without changing behavior. If hand tracking is lost after an
+object has been detected, the last box is retained and guidance pauses. “Hand
+not detected” is spoken only after the hand has remained absent for three
+seconds and repeats no more than once every five seconds.
 
-Press `q` or Escape to close the camera display. When finished:
+### Stereo Depth Experiment
 
-```bash
-conda deactivate
-```
-
-## Local Qwen video object-detection benchmark
-
-`hand_object_detection/qwen_video_check.py` runs the official
-`Qwen/Qwen3-VL-2B-Instruct` model locally. Frames and prompts remain on the Mac;
-only the initial model download requires internet access. The model is loaded
-once and reused across samples, and loading time is reported separately from
-per-frame inference.
-
-Install the local inference dependencies in the Conda environment:
-
-```bash
-python -m pip install "transformers>=4.57" torch torchvision pillow
-```
-
-Run the same four-frame Campbell's soup comparison used for Gemini:
+Rigidly mount the Anker main camera to the left of the Logitech C270. Print a
+checkerboard with 9×6 inner corners (10×7 squares), measure one square, then
+capture 20 varied views visible to both cameras:
 
 ```bash
 cd hand_object_detection
-python qwen_video_check.py \
-  --object "Campbell's soup" \
-  --start-seconds 24 \
-  --end-seconds 30 \
-  --sample-every-seconds 2 \
-  --no-open
+python stereo_calibrate.py --square-mm 25
 ```
 
-The first run downloads several gigabytes of weights. Later runs reuse the
-local Hugging Face cache. On Apple Silicon, the script uses Metal automatically
-and retains the model between frames. It writes annotated frames, a review MP4,
-and `results.json` under `hand_object_detection/qwen_video_test_output/`.
-
-### Four-bit MLX benchmark on Apple Silicon
-
-`qwen_mlx_video_check.py` runs the same benchmark with the 4-bit
-`mlx-community/Qwen3-VL-2B-Instruct-4bit` checkpoint and the Apple-optimized
-MLX backend. It is kept separate from the PyTorch script for direct comparison.
-
-Install MLX-VLM inside the activated Conda environment:
+Press Space to save each valid pair. The tools automatically identify the
+Anker and Logitech by their persistent macOS camera IDs. Each accepted pair is
+saved in a timestamped `stereo_calibration_images/` folder as raw and
+corner-annotated images. Validate rectification and depth before connecting
+stereo to guidance:
 
 ```bash
-python -m pip install --upgrade mlx-vlm
+python stereo_depth_check.py
 ```
 
-Run the four-frame comparison at 1280-pixel input width:
-
-```bash
-cd hand_object_detection
-python qwen_mlx_video_check.py \
-  --object "Campbell's soup" \
-  --start-seconds 24 \
-  --end-seconds 30 \
-  --sample-every-seconds 2 \
-  --upload-width 1280 \
-  --no-open
-```
-
-The first run downloads the approximately 1.8 GB quantized checkpoint. The
-model remains loaded across sampled frames and later runs reuse the cache.
-
-Test several generic objects without OCR in one run:
-
-```bash
-python qwen_mlx_batch_check.py
-```
-
-By default, this checks `water`, `cereal`, `soup can`, and `ham` on the frame
-at 26 seconds using a 960-pixel input and the 4-bit
-`mlx-community/Qwen3-VL-4B-Instruct-4bit` checkpoint. Generic mode accepts any
-brand and identifies the requested category from appearance, packaging, and
-context without requiring matching brand text. The model is loaded only once.
-The first run downloads the 4B checkpoint. The output folder contains a
-labeled image for every object, a combined `batch_summary.jpg`, and a
-`results.json` file with each inference time. Change the objects or timestamp
-without changing the script:
-
-```bash
-python qwen_mlx_batch_check.py \
-  --objects water cereal "soup can" ham \
-  --time-seconds 26
-```
-
-Add local SigLIP 2 crop verification to reject Qwen boxes that resemble a
-different grocery category:
-
-```bash
-python qwen_mlx_batch_check.py \
-  --objects water cereal "soup can" ham \
-  --time-seconds 26 \
-  --upload-width 960 \
-  --siglip-verify \
-  --output-dir qwen_video_test_output/generic_4b_960_siglip
-```
-
-The user still enters short names such as `cereal`. The script automatically
-expands them into visual descriptions and compares each Qwen crop with common
-competing grocery categories such as tuna, soup, water, and ham. The first run
-downloads `google/siglip2-base-patch16-224`; later runs reuse the local cache.
-Qwen time, SigLIP time, category scores, and the final accept/reject decision
-are saved in `results.json`.
-
-Measure accuracy across the 12 labeled stationary-frame cases in `test1.mp4`:
-
-```bash
-python qwen_siglip_accuracy_check.py
-```
-
-The benchmark loads Qwen and SigLIP once, tests all four categories at 0, 20,
-and 26 seconds, then reports the confusion matrix, accuracy, precision, recall,
-specificity, F1 score, and correct-detection latency. It saves every annotated
-case, `accuracy_summary.jpg`, and a detailed `results.json`. Use `--cases-json`
-to evaluate another labeled video without editing the script.
-
-OCR verification is disabled by default, which is appropriate for generic
-objects that may not contain useful text. For faster 960-pixel Qwen proposals
-with offline text verification, add `--ocr-verify`. The verifier uses macOS
-Vision OCR on the corresponding crop
-from the original full-resolution frame, then accepts the box only when every
-distinctive target word matches. Rejected candidates are drawn in orange in
-the review video.
-
-```bash
-python qwen_mlx_video_check.py \
-  --object "Campbell's soup" \
-  --start-seconds 24 \
-  --end-seconds 26 \
-  --sample-every-seconds 2 \
-  --upload-width 960 \
-  --ocr-verify \
-  --output-dir qwen_video_test_output/test1_campbells_mlx_960_ocr \
-  --no-open
-```
-
-OCR text, match decisions, OCR latency, Qwen candidate boxes, and accepted
-boxes are recorded in `results.json`. This OCR mode is macOS-only.
+Click a point in the Anker view to inspect its depth. Recalibrate if horizontal
+features do not align or the reported stereo RMS exceeds one pixel.

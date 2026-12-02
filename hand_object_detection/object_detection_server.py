@@ -1,4 +1,4 @@
-"""Serve Qwen + SigLIP and optional OCR detections to Pi hand guidance.
+"""Serve Gemini hard-negative detections to Pi hand guidance.
 
 The Raspberry Pi keeps ownership of the USB camera. It sends a resized JPEG
 over the private USB-network connection, and this Mac server returns a
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import signal
 import threading
 import time
 import urllib.parse
@@ -20,13 +21,11 @@ import cv2
 import numpy as np
 
 from hand_orientation import (
-    DEFAULT_QWEN_MAX_NEW_TOKENS,
-    DEFAULT_QWEN_MODEL,
-    DEFAULT_QWEN_UPLOAD_WIDTH,
-    DEFAULT_OCR_FUZZY_THRESHOLD,
-    DEFAULT_OCR_MIN_CONFIDENCE,
-    DEFAULT_SIGLIP_MODEL,
-    QwenSiglipObjectDetector,
+    DEFAULT_DETECTION_SLOW_SECONDS,
+    DEFAULT_GEMINI_JPEG_QUALITY,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_UPLOAD_WIDTH,
+    GeminiHardNegativeObjectDetector,
 )
 
 
@@ -36,12 +35,14 @@ MAX_JPEG_BYTES = 10 * 1024 * 1024
 class ObjectDetectionHTTPServer(ThreadingHTTPServer):
     """Serve detection and debug-preview requests on the private USB link."""
 
-    daemon_threads = True
+    # Let an in-flight Gemini request finish during orderly shutdown.
+    daemon_threads = False
+    block_on_close = True
 
     def __init__(
         self,
         address: tuple[str, int],
-        detector: QwenSiglipObjectDetector,
+        detector: GeminiHardNegativeObjectDetector,
         target_name: str,
     ) -> None:
         super().__init__(address, ObjectDetectionRequestHandler)
@@ -86,7 +87,9 @@ class ObjectDetectionRequestHandler(BaseHTTPRequestHandler):
             {
                 "status": "ready",
                 "target": self.server.target_name,
-                "ocr_verification": self.server.detector.ocr_enabled,
+                "detector": self.server.detector.backend,
+                "model": self.server.detector.model_id,
+                "prompt_variant": self.server.detector.prompt_variant,
             },
         )
 
@@ -130,6 +133,7 @@ class ObjectDetectionRequestHandler(BaseHTTPRequestHandler):
         try:
             with self.server.detection_lock:
                 detection = self.server.detector.detect(frame)
+                detection_reason = self.server.detector.last_result_reason
         except Exception as error:
             self.log_error("Object detection failed: %s", error)
             self._send_json(
@@ -162,10 +166,20 @@ class ObjectDetectionRequestHandler(BaseHTTPRequestHandler):
                 "latency_seconds": round(latency_seconds, 3),
                 "source_size": [frame_width, frame_height],
             }
+        payload.update(
+            {
+                "reason": detection_reason,
+                "message": (
+                    "Detection may take longer."
+                    if latency_seconds > DEFAULT_DETECTION_SLOW_SECONDS
+                    else None
+                ),
+            }
+        )
         self._send_json(HTTPStatus.OK, payload)
         print(
             f"{payload['status']}: {self.server.target_name}; "
-            f"{latency_seconds:.2f}s"
+            f"{latency_seconds:.2f}s; reason={payload['reason']}"
         )
 
     def _read_jpeg(self) -> np.ndarray | None:
@@ -204,7 +218,7 @@ class ObjectDetectionRequestHandler(BaseHTTPRequestHandler):
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Run Qwen + SigLIP and optional Apple Vision OCR on the computer "
+            "Run Gemini hard-negative exact-product detection on the computer "
             "and serve boxes to the Pi."
         )
     )
@@ -225,33 +239,16 @@ def parse_args() -> argparse.Namespace:
         default=8000,
         help="TCP port used by the Pi (default: 8000)",
     )
-    parser.add_argument("--qwen-model", default=DEFAULT_QWEN_MODEL)
+    parser.add_argument("--gemini-model", default=DEFAULT_GEMINI_MODEL)
     parser.add_argument(
-        "--qwen-upload-width",
+        "--gemini-upload-width",
         type=int,
-        default=DEFAULT_QWEN_UPLOAD_WIDTH,
+        default=DEFAULT_GEMINI_UPLOAD_WIDTH,
     )
     parser.add_argument(
-        "--qwen-max-new-tokens",
+        "--gemini-jpeg-quality",
         type=int,
-        default=DEFAULT_QWEN_MAX_NEW_TOKENS,
-    )
-    parser.add_argument("--siglip-model", default=DEFAULT_SIGLIP_MODEL)
-    parser.add_argument("--siglip-min-margin", type=float, default=0.0)
-    parser.add_argument(
-        "--ocr-verify",
-        action="store_true",
-        help="Require Apple Vision OCR to match an exact branded product",
-    )
-    parser.add_argument(
-        "--ocr-fuzzy-threshold",
-        type=float,
-        default=DEFAULT_OCR_FUZZY_THRESHOLD,
-    )
-    parser.add_argument(
-        "--ocr-min-confidence",
-        type=float,
-        default=DEFAULT_OCR_MIN_CONFIDENCE,
+        default=DEFAULT_GEMINI_JPEG_QUALITY,
     )
     parser.add_argument(
         "--no-preview",
@@ -270,16 +267,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--host must identify the USB interface used by the Pi")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    if args.qwen_upload_width <= 0:
-        parser.error("--qwen-upload-width must be greater than zero")
-    if args.qwen_max_new_tokens <= 0:
-        parser.error("--qwen-max-new-tokens must be greater than zero")
-    if args.siglip_min_margin < 0.0:
-        parser.error("--siglip-min-margin cannot be negative")
-    if not 0.0 <= args.ocr_fuzzy_threshold <= 1.0:
-        parser.error("--ocr-fuzzy-threshold must be between 0 and 1")
-    if not 0.0 <= args.ocr_min_confidence <= 1.0:
-        parser.error("--ocr-min-confidence must be between 0 and 1")
+    if args.gemini_upload_width <= 0:
+        parser.error("--gemini-upload-width must be greater than zero")
+    if not 1 <= args.gemini_jpeg_quality <= 100:
+        parser.error("--gemini-jpeg-quality must be between 1 and 100")
     return args
 
 
@@ -289,16 +280,19 @@ def main() -> None:
     if not target_name:
         raise SystemExit("--object cannot be empty")
 
-    detector = QwenSiglipObjectDetector(
+    shutdown_requested = threading.Event()
+
+    def request_shutdown(_signum: int, _frame: object) -> None:
+        """Route launcher termination through the normal cleanup path."""
+        shutdown_requested.set()
+
+    previous_sigterm_handler = signal.signal(signal.SIGTERM, request_shutdown)
+
+    detector = GeminiHardNegativeObjectDetector(
         target_name=target_name,
-        model_id=args.qwen_model,
-        upload_width=args.qwen_upload_width,
-        max_new_tokens=args.qwen_max_new_tokens,
-        siglip_model_id=args.siglip_model,
-        siglip_min_margin=args.siglip_min_margin,
-        ocr_verify=args.ocr_verify,
-        ocr_fuzzy_threshold=args.ocr_fuzzy_threshold,
-        ocr_min_confidence=args.ocr_min_confidence,
+        model_id=args.gemini_model,
+        upload_width=args.gemini_upload_width,
+        jpeg_quality=args.gemini_jpeg_quality,
     )
     server = ObjectDetectionHTTPServer(
         (args.host, args.port),
@@ -306,10 +300,8 @@ def main() -> None:
         target_name,
     )
     print(f"Computer detector ready for target: {target_name}")
-    print(
-        "Apple Vision OCR verification: "
-        f"{'enabled' if args.ocr_verify else 'disabled'}"
-    )
+    print(f"Detector: {detector.backend}; model: {detector.model_id}")
+    print(f"Prompt variant: {detector.prompt_variant}")
     print(f"Health check: http://{args.host}:{args.port}/health")
     print(f"Pi endpoint: http://{args.host}:{args.port}/detect")
     print(f"Debug preview: http://{args.host}:{args.port}/preview")
@@ -323,7 +315,7 @@ def main() -> None:
     server_thread.start()
     window_name = f"Pi Hand Guidance Debug - {target_name}"
     try:
-        while server_thread.is_alive():
+        while server_thread.is_alive() and not shutdown_requested.is_set():
             if args.no_preview:
                 time.sleep(0.1)
                 continue
@@ -345,6 +337,7 @@ def main() -> None:
         server.server_close()
         if not args.no_preview:
             cv2.destroyAllWindows()
+        signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
 
 if __name__ == "__main__":
